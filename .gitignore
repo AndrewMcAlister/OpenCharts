@@ -13,3 +13,6 @@ dist-lib
 *.tgz
 # Scratch for the local market-data service: vendor probes and captured logs.
 .service/
+# Editor-local settings and workspace state. Not project configuration: whatever
+# is useful to everyone belongs in a committed file with a different name.
+.vscode/

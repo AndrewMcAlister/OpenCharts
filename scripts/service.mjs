@@ -11,6 +11,11 @@ import { fileURLToPath } from "node:url";
  *   npm run service:status       NSSM state plus GET /api/health
  *   npm run service:remove       stop and unregister
  *
+ * The service name defaults to OpenCharts. Register it under another name with
+ * `--name=McMarkets` or OPENCHARTS_SERVICE_NAME; logs follow the name unless
+ * OPENCHARTS_LOG_DIR is set. Every command accepts the flag, so
+ * `npm run service:status -- --name=McMarkets` inspects that service.
+ *
  * Also `node scripts/service.mjs start|stop|restart`.
  *
  * Needs an elevated prompt (NSSM writes to the service control manager). Nothing
@@ -19,13 +24,22 @@ import { fileURLToPath } from "node:url";
  *
  * The service account is LocalSystem by default, which reads this working copy
  * and talks to the market-data service on loopback fine. To run as yourself:
- *   nssm set OpenCharts ObjectName .\\YourUser YourPassword
+ *   nssm set <name> ObjectName .\\YourUser YourPassword
  */
 
-const SERVICE = "OpenCharts";
+const requestedName = process.argv
+  .slice(2)
+  .map((arg) => /^--name=(.+)$/.exec(arg)?.[1])
+  .find(Boolean);
+const SERVICE = (requestedName || process.env.OPENCHARTS_SERVICE_NAME || "OpenCharts").trim();
+if (!/^[A-Za-z0-9][A-Za-z0-9_. -]*$/.test(SERVICE)) {
+  console.error(`[service] "${SERVICE}" is not a valid Windows service name.`);
+  process.exit(2);
+}
+
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const ENTRY = path.join(ROOT, "server", "index.mjs");
-const LOG_DIR = process.env.OPENCHARTS_LOG_DIR || path.join(process.env.PROGRAMDATA || ROOT, "OpenCharts");
+const LOG_DIR = process.env.OPENCHARTS_LOG_DIR || path.join(process.env.PROGRAMDATA || ROOT, SERVICE);
 
 /**
  * Every knob `server/config.mjs` reads that is worth carrying from the shell into
@@ -137,7 +151,8 @@ function install(rest) {
     if (!fs.existsSync(file)) fs.writeFileSync(file, "");
   }
 
-  if (isInstalled()) {
+  const installed = isInstalled();
+  if (installed) {
     console.log(`${SERVICE} is already installed — reconfiguring it.`);
   } else {
     must("install", SERVICE, process.execPath, ENTRY);
@@ -175,7 +190,13 @@ function install(rest) {
   console.log(`  log:      ${log}`);
   console.log(`  env:      ${env.size ? [...env].map(([k, v]) => `${k}=${v}`).join(" ") : "(defaults)"}`);
 
-  must("start", SERVICE);
+  // `nssm start` refuses a service that is already running, and a reconfigure
+  // only takes effect on restart: stop-start it when it is up, start it when not.
+  if (installed && nssm("status", SERVICE).out === "SERVICE_RUNNING") {
+    must("restart", SERVICE);
+  } else {
+    must("start", SERVICE);
+  }
   return reportHealth(env);
 }
 
@@ -209,7 +230,7 @@ const actions = {
 const action = actions[command];
 if (!action) {
   console.error(`usage: node scripts/service.mjs <${Object.keys(actions).join("|")}> [install options]`);
-  console.error("install options: --env=KEY=VALUE (repeatable), --allow-no-build");
+  console.error("options: --name=NAME, --env=KEY=VALUE (repeatable, install only), --allow-no-build (install only)");
   process.exit(2);
 }
 Promise.resolve(action(rest)).catch((error) => fail(error?.stack || String(error)));

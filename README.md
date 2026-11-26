@@ -797,7 +797,8 @@ One Node process, one port. It binds loopback by default, because every chart
 frame it serves costs metered vendor units; publishing it to a tunnel or a LAN is
 two environment variables, covered in
 [the adapter's README](examples/mmds-adapter/README.md#reaching-it-from-another-machine).
-On Windows, NSSM registers it so it comes back after a reboot and after a crash:
+On Windows, NSSM registers it so it comes back after a reboot and after a crash
+(add `-- --name=McMarkets` to register it under another name):
 
 ```bash
 npm run service:install   # from an elevated prompt
@@ -864,7 +865,7 @@ network requests. Drop those components if you want a strictly offline build.
 | `npm run check:package` | Verify the package matches its `exports` (run after `build:lib`) |
 | `npm run preview` | Preview the production build |
 | `npm run service` | Run the bridge in the foreground: serves `dist/` plus `/api` on `127.0.0.1:4173` |
-| `npm run service:install` | Register it as a Windows service with NSSM (elevated), start it, print the log path |
+| `npm run service:install` | Register it as a Windows service with NSSM (elevated; `-- --name=NAME` for a custom service name), start it, print the log path |
 | `npm run service:status` | NSSM state plus `GET /api/health` — symbols, upstream, pump, cache |
 | `npm run service:start` / `:stop` / `:restart` | Control the registered service |
 | `npm run service:remove` | Stop and unregister (logs are left on disk) |

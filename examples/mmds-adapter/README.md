@@ -134,16 +134,27 @@ npm run service:status     # NSSM state + GET /api/health
 npm run service:remove
 ```
 
+The service name defaults to `OpenCharts`. Register it under another name with
+`--name=McMarkets` (or `OPENCHARTS_SERVICE_NAME`), and pass the same flag to the
+other commands:
+
+```bash
+npm run service:install -- --name=McMarkets
+npm run service:status -- --name=McMarkets
+```
+
 Configuration travels as service environment variables (`AppEnvironmentExtra`),
 which `service:install` fills from the shell it was run in — so set `MMDS_*` first,
 then install, rather than editing anything into `server/`. There is no `.env` in
 this deployment, which is how a stale `PORT` ends up baked into a machine.
 
-Logs go to `%PROGRAMDATA%\OpenCharts\OpenCharts.log` (override the directory with
+Logs go to `%PROGRAMDATA%\<service name>\<service name>.log` — by default
+`%PROGRAMDATA%\OpenCharts\OpenCharts.log` (override the directory with
 `OPENCHARTS_LOG_DIR`); NSSM rotates the file at 10 MB. The incident entry in
 [docs/OPERATIONS.md](../../docs/OPERATIONS.md) is where to look when it stops serving.
 
-Redeploying is two commands: `npm run build:mmds`, then `nssm restart OpenCharts`.
+Redeploying is two commands: `npm run build:mmds`, then
+`nssm restart OpenCharts` (or the name you registered).
 
 ## Reaching it from another machine
 

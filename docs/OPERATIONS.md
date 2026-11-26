@@ -167,8 +167,11 @@ Unrelated to fees: the always-on bridge that serves `dist/` and `/api` for the
 [mmds adapter](../examples/mmds-adapter/README.md). `npm run service:status` prints
 the NSSM state and the body of `GET /api/health`, which says which half is broken —
 `upstream.ok` false is the market-data service on `:8003`, not this one. Logs:
-`%PROGRAMDATA%\OpenCharts\OpenCharts.log` (rotated at 10 MB). `npm run service:restart`
-restarts it; config lives in the service's environment, never in a file it reads.
+`%PROGRAMDATA%\<service name>\<service name>.log` — `%PROGRAMDATA%\OpenCharts\OpenCharts.log`
+for the default name (rotated at 10 MB). `npm run service:restart` restarts it; if the
+service was registered under another name, add `-- --name=<name>` to `service:status`,
+`service:restart` and friends. Config lives in the service's environment, never in a
+file it reads.
 
 If the process is up and healthy locally but every request through a tunnel or
 domain comes back `400 bad_host`, the guard is refusing a `Host` header it has

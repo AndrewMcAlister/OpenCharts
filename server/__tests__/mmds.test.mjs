@@ -14,7 +14,7 @@ vi.hoisted(() => {
   process.env.MMDS_FETCH_GAP_MS = "0";
 });
 
-const { getBars, getPrices, naiveToWallMs, parseVendorTime, straddle, wallDateOf, wallToUtc, zoneOf } =
+const { getBars, getIntraday, getPrices, naiveToWallMs, parseVendorTime, straddle, wallDateOf, wallToUtc, zoneOf } =
   await import("../mmds.mjs");
 
 /** A fetch Response shaped the way `call()` reads it. */
@@ -121,6 +121,23 @@ describe("calls to the market-data service", () => {
     expect(bodies[0].max_age_seconds).toBe(15);
     expect("max_age_seconds" in bodies[1]).toBe(false); // the service's own default: answered from its cache, free
   });
+
+  it("anchors an intraday pull to the window a paging chart asked for", async () => {
+    const bodies = [];
+    vi.stubGlobal("fetch", vi.fn(async (_url, init) => {
+      bodies.push(JSON.parse(init.body));
+      return reply(200, { bars: {} });
+    }));
+
+    await getIntraday(["AAPL"], "US", "1Hour", 500, true, { from: "2026-11-03", to: "2026-11-04" });
+    await getIntraday(["AAPL"], "US", "1Hour", 500, false);
+
+    expect(bodies[0]).toMatchObject({ from: "2026-11-03", to: "2026-11-04", limit: 500 });
+    // No edge still means the newest tape. Sending today's date instead would
+    // make a first paint a windowed pull with no way to look further back.
+    expect("from" in bodies[1] || "to" in bodies[1]).toBe(false);
+  });
+
 });
 
 describe("straddle", () => {

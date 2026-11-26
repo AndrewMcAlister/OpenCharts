@@ -135,7 +135,89 @@ describe("candles", () => {
     // Same boundary as a request must not return that bar again, or scroll-back
     // hands the chart the same bar forever.
     expect(older.candles).toEqual([]);
-    expect(getIntraday).toHaveBeenCalledTimes(1); // served out of the owned tape
+    // The request is past the newest tape, so it is a window of its own: MMDS
+    // must be asked for those sessions, not for the newest 500 buckets again.
+    expect(getIntraday).toHaveBeenCalledTimes(2);
+    expect(getIntraday.mock.calls[1][5]).toMatchObject({ from: "2026-07-22", to: "2026-11-20" });
+  });
+
+  it("pages with the window the chart asked for, not the newest tape", async () => {
+    getIntraday.mockImplementation(async (_symbols, _country, _frame, _limit, _allow, window) => {
+      // A window-less request returns the newest tape, which is what the old
+      // bridge did for every page; answering the window is the behaviour under
+      // test, and only that answer contains the older bar.
+      if (!window) return intradayPayload("AAPL", [row("2026-11-20T11:30:00", 4, 4, 4, 4)]);
+      return intradayPayload("AAPL", [
+        row(`${window.from}T09:30:00`, 1, 1, 1, 1),
+        row(`${window.to}T09:30:00`, 2, 2, 2, 2),
+      ]);
+    });
+
+    const { candles } = await getCandles({
+      symbol: "AAPL",
+      timeframe: "1h",
+      fromMs: Date.UTC(2026, 10, 18, 14, 30),
+      toMs: Date.UTC(2026, 10, 20, 15, 30),
+    });
+
+    expect(getIntraday).toHaveBeenCalledTimes(1);
+    // Both are exchange-local session dates, and `to` is inclusive: 15:30Z on
+    // the 20th is still the 20th's session, so nothing is filed under the 21st.
+    expect(getIntraday.mock.calls[0][5]).toEqual({ from: "2026-11-18", to: "2026-11-20" });
+    expect(candles.map((c) => c.open)).toEqual([1, 2]);
+  });
+
+  it("derives a window from toMs alone, so scroll-back leaves the newest tape", async () => {
+    const asked = [];
+    getIntraday.mockImplementation(async (_symbols, _country, _frame, _limit, _allow, window) => {
+      asked.push(window);
+      // The first paint's bar is newer than the page's `toMs`, so an
+      // unwindowed answer would come back empty and scroll-back would stall.
+      if (!window) return intradayPayload("AAPL", [row("2026-11-20T11:30:00", 5, 5, 5, 5)]);
+      return intradayPayload("AAPL", [row(`${window.from}T09:30:00`, 3, 3, 3, 3)]);
+    });
+
+    const recent = await getCandles({ symbol: "AAPL", timeframe: "1h" });
+    const oldestMs = recent.candles[0].time * 1000;
+    const older = await getCandles({ symbol: "AAPL", timeframe: "1h", toMs: oldestMs });
+
+    expect(asked).toHaveLength(2);
+    expect(asked[1].to).toBe("2026-11-20");
+    expect(asked[1].from < "2026-11-19").toBe(true); // wide enough for 500 hourly buckets
+    expect(older.candles.map((c) => c.open)).toEqual([3]);
+    expect(older.meta.tapeWindow).toEqual(asked[1]);
+  });
+
+  it("sizes a four-hour window inside the vendor's 600-day depth", async () => {
+    getIntraday.mockResolvedValue(intradayPayload("AAPL", []));
+
+    await getCandles({ symbol: "AAPL", timeframe: "4h", toMs: Date.UTC(2026, 10, 20, 15, 30) });
+
+    const asked = getIntraday.mock.calls[0][5];
+    expect(asked.to).toBe("2026-11-20");
+    // 500 4h buckets need about 250 sessions. Sizing from one bucket per
+    // session instead of two hits the 600-day vendor cap, and both window
+    // dates are inclusive, so the request would span 601 days and be refused.
+    expect(asked.from).toBe("2025-12-02");
+    const days = (Date.parse(`${asked.to}T00:00:00Z`) - Date.parse(`${asked.from}T00:00:00Z`)) / 86_400_000 + 1;
+    expect(days).toBeLessThanOrEqual(600);
+  });
+
+  it("caches per window: the same page is free, the next page is not", async () => {
+    getIntraday.mockResolvedValue(intradayPayload("AAPL", []));
+    const page = {
+      symbol: "AAPL",
+      timeframe: "1h",
+      fromMs: Date.UTC(2026, 10, 18, 14, 30),
+      toMs: Date.UTC(2026, 10, 19, 14, 30),
+    };
+
+    await getCandles(page);
+    await getCandles(page);
+    expect(getIntraday).toHaveBeenCalledTimes(1); // a repaint of the same page
+
+    await getCandles({ ...page, fromMs: Date.UTC(2026, 10, 17, 14, 30), toMs: Date.UTC(2026, 10, 18, 14, 30) });
+    expect(getIntraday).toHaveBeenCalledTimes(2); // the page one session older
   });
 
   it("reports how far back this (symbol, frame) actually reaches", async () => {

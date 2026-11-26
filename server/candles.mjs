@@ -3,6 +3,7 @@ import {
   getBars,
   getIntraday,
   naiveToWallMs,
+  wallDateOf,
   wallToUtc,
   zoneOf,
   zoneOffsetMs,
@@ -14,10 +15,13 @@ import { bareId, countryOf, findSymbol } from "./universe.mjs";
  *
  * Two properties of the market-data service drive the shape of this module:
  *
- *  - The intraday tape has no date anchor. `limit` is the newest N buckets and
- *    the service caps it at 500, so the deepest owned window is cached per
- *    (symbol, frame) and every request is sliced out of that. Going further
- *    back than the tape owns is answered with an empty series, never a lie.
+ *  - The intraday tape is addressed by exchange-local date window. A request
+ *    with an edge asks MMDS for the window that edge falls in, and MMDS serves
+ *    the exact window it has already pulled from its tape; a repeated page is
+ *    free. A request with no edge at all means "the newest `limit` bars", the
+ *    one shape MMDS answers without a date and the deepest it keeps (500).
+ *    Going below what the tape owns is answered with an empty series, never a
+ *    lie.
  *  - Bar timestamps are exchange-local wall clock, so each bar is converted
  *    through the instrument's IANA zone before it can become an epoch.
  *
@@ -117,10 +121,11 @@ function sortRows(rows) {
 // ── Cache ───────────────────────────────────────────────────────────────────
 
 /**
- * Cache of whole source windows, not of answers: an intraday entry holds the
- * full owned tape for a (symbol, frame) and requests slice from it, so ten
- * chart requests for one symbol cost one vendor call. Negative results are
- * cached briefly to stop a failing symbol from being retried on every paint.
+ * Cache of whole source windows, not of answers: an intraday entry holds every
+ * bar of one window (or of the newest tape when the request had no edge), and
+ * requests slice from it, so ten charts drawing the same page cost one vendor
+ * call. Negative results are cached briefly to stop a failing symbol from being
+ * retried on every paint.
  */
 const cache = new Map(); // key -> { expires, rows, meta }
 const inflight = new Map(); // key -> promise
@@ -164,8 +169,56 @@ function sessionStep(needed) {
 
 const INTRADAY_WINDOW = 500; // the service's ceiling, and the cache's depth
 
-async function loadIntraday(id, country, frame) {
-  const payload = await getIntraday([id], country, frame.mmds, INTRADAY_WINDOW, config.intradayAllowFetch);
+const DAY_MS = 86_400_000;
+/** A US regular session. The padding below only has to be the right order of magnitude. */
+const SESSION_MS = 6.5 * 60 * 60 * 1000;
+/** The deepest range the vendor answers; MMDS caps its own pulls at 600 days. */
+const VENDOR_DEPTH_DAYS = 600;
+
+/**
+ * The exchange-local session dates a paged intraday request covers.
+ *
+ * MMDS records a completed pull against exactly the `{from, to}` it was given
+ * and serves that window from its tape afterwards, so deriving the same pair
+ * for the same request is what makes a repeated page free. Both dates are
+ * inclusive; `toMs` is exclusive, so the newest session is the one containing
+ * the last instant it admits (a page starting at midnight would otherwise be
+ * filed under the next day).
+ *
+ * Without a lower edge the window is sized to hold `limit` buckets: `limit`
+ * times the frame, padded for the 17.5 hours a US session is closed and for
+ * the weekend, because only five of seven calendar days trade. Asking for more
+ * than the vendor keeps would only widen the marker, not the answer.
+ */
+function intradayWindow(fromMs, toMs, zone, frame, limit) {
+  const newest = wallDateOf(zone, Math.max(0, toMs - 1));
+  let startMs = fromMs;
+  if (!(startMs > 0)) {
+    // A session carries at least two bucket-widths' worth of candles for any
+    // supported frame: 13 30-minute buckets, 7 hourly ones, and *two* 4-hour
+    // ones from the 6.5-hour session. The floor alone says one for 4h, which
+    // doubles the lookback into the vendor's ceiling; the answer is still one
+    // pull of 500 buckets, so size for the service's ceiling rather than the
+    // caller's (possibly larger) limit.
+    const wanted = Math.min(limit, INTRADAY_WINDOW);
+    const perSession = Math.max(2, Math.floor(SESSION_MS / frame.ms));
+    const sessions = Math.ceil(wanted / perSession);
+    const days = Math.min(VENDOR_DEPTH_DAYS, Math.ceil((sessions * 7) / 5) + 3);
+    startMs = toMs - days * DAY_MS;
+  }
+  const oldest = wallDateOf(zone, Math.max(0, startMs));
+  return oldest <= newest ? { from: oldest, to: newest } : { from: newest, to: newest };
+}
+
+async function loadIntraday(id, country, frame, window) {
+  const payload = await getIntraday(
+    [id],
+    country,
+    frame.mmds,
+    INTRADAY_WINDOW,
+    config.intradayAllowFetch,
+    window,
+  );
   const bars = sortRows(
     (payload?.bars?.[id]?.rows ?? []).map((row) => candleFromRow(row, { zone: zoneOf(country), ms: frame.ms })),
   );
@@ -175,11 +228,11 @@ async function loadIntraday(id, country, frame) {
       source: "intraday",
       fetched: payload?.fetched ?? null,
       complete: payload?.complete ?? null,
-      // The tape is finite, and this frame can never go back further than this:
-      // the deepest request the service accepts is INTRADAY_WINDOW buckets of
-      // the most recent tape, with no way to ask for an older window. How far
-      // back that reaches is reported as `oldestOwnedSec` by getCandles.
+      // The most one pull can answer, whether the request named a window or not.
       deepestBuckets: INTRADAY_WINDOW,
+      // What MMDS was asked for, so a caller can see why a page stops where it
+      // does. `null` means the newest tape, which has no date.
+      tapeWindow: window ?? null,
     },
   };
 }
@@ -262,11 +315,12 @@ export async function getCandles(request) {
 
   const limit = Math.min(1000, Math.max(1, Number(request.limit) || 500));
   const toMs = Number(request.toMs) || Date.now();
-  // Only bound the lower edge when the caller asked for one. The default means
-  // "the most recent `limit` bars"; deriving a window of limit * frame-span
-  // would answer a holiday week with fewer bars than were asked for.
+  // An edge in the request means the caller is paging, not asking for "the
+  // newest N bars": for intraday that is the difference between a window MMDS
+  // can cache against and an anchorless call it must answer from what it holds.
   const explicitWindow = Number(request.fromMs) > 0;
   const fromMs = explicitWindow ? Number(request.fromMs) : 0;
+  const paged = explicitWindow || Number(request.toMs) > 0;
   const country = countryOf(symbol);
 
   if (frame.empty) {
@@ -300,8 +354,16 @@ export async function getCandles(request) {
     rows = frame.weekly ? aggregateWeeks(entry.rows, zoneOf(country)) : entry.rows;
     meta = { ...entry.meta, sessions };
   } else {
-    const entry = await getOrLoad(`i:${country}:${symbol}:${frame.mmds}`, config.candleTtlMs, () =>
-      loadIntraday(symbol, country, frame),
+    // A paged request names the sessions it wants and gets them even when the
+    // service's newest 500 buckets no longer reach that far; no edge at all
+    // keeps the old "newest tape" request, which is what a first paint wants.
+    const zone = zoneOf(country);
+    const window = paged ? intradayWindow(fromMs, toMs, zone, frame, limit) : null;
+    const key = `i:${country}:${symbol}:${frame.mmds}:${
+      window ? `${window.from}..${window.to}` : "latest"
+    }`;
+    const entry = await getOrLoad(key, config.candleTtlMs, () =>
+      loadIntraday(symbol, country, frame, window),
     );
     rows = entry.rows;
     meta = entry.meta;
@@ -328,8 +390,9 @@ export async function getCandles(request) {
       substitute: frame.substitute ?? null,
       returned: candles.length,
       available: rows.length,
-      // Seconds, like the candles: how far back this (symbol, frame) actually
-      // reaches, so a caller can tell "no more history" from "no data today".
+      // Seconds, like the candles: how far back the source answered. For a
+      // windowed intraday pull this is the window's oldest bar, not the whole
+      // tape; `tapeWindow` names the dates MMDS was asked for.
       oldestOwnedSec: rows.length ? toEpochSec(rows[0].time) : null,
       newestOwnedSec: rows.length ? toEpochSec(rows[rows.length - 1].time) : null,
       windowFromMs: fromMs,

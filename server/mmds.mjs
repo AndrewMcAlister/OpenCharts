@@ -158,13 +158,19 @@ export const getBars = (symbols, countryCode, sessions, allowFetch) =>
   });
 
 /**
- * 5-minute bars and their 15m/30m/1h/4h aggregates. There is no date anchor:
- * `limit` is the newest N buckets, capped at 500 by the service.
+ * 5-minute bars and their 15m/30m/1h/4h aggregates. Without `window` there is
+ * no date anchor: `limit` is the newest N buckets, capped at 500.
+ *
+ * `window` is `{ from, to }`, both exchange-local `YYYY-MM-DD` session dates and
+ * both inclusive. Passing it is what lets a chart page backwards: the service
+ * reads and fetches that window, and once it has recorded a complete pull of
+ * the exact window it answers from its own tape however old the pull is. The
+ * same page asked for twice is therefore free.
  *
  * A cold frame that has to be pulled from the vendor takes about a minute, so
  * this uses the long budget and the caller should expect to wait once.
  */
-export const getIntraday = (symbols, countryCode, timeframe, limit, allowFetch) =>
+export const getIntraday = (symbols, countryCode, timeframe, limit, allowFetch, window) =>
   callLane("/bars/intraday", {
     method: "POST",
     body: {
@@ -173,6 +179,7 @@ export const getIntraday = (symbols, countryCode, timeframe, limit, allowFetch) 
       timeframe,
       limit: Math.min(500, Math.max(1, limit)),
       allow_fetch: allowFetch,
+      ...(window?.from && window?.to ? { from: window.from, to: window.to } : {}),
     },
     timeoutMs: config.candleTimeoutMs,
   });

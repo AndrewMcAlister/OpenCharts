@@ -1,0 +1,6 @@
+{
+  "symbols": [
+    { "id": "AAPL", "country": "US", "name": "Apple Inc." },
+    { "id": "AAPL", "country": "AU", "name": "A duplicate, which must not load" }
+  ]
+}

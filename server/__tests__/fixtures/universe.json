@@ -1,0 +1,8 @@
+{
+  "symbols": [
+    { "id": "AAPL", "country": "US", "name": "Apple Inc." },
+    { "id": "MSFT", "country": "US", "name": "Microsoft Corp." },
+    { "id": "CBA", "country": "AU", "name": "Commonwealth Bank of Australia" },
+    { "id": "QAN", "country": "AU", "name": "Quantium Solutions", "tickSize": 0.02 }
+  ]
+}

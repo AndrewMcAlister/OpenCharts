@@ -162,6 +162,27 @@ Move any claimed funds to a new key immediately (claim first if you still contro
 ### Reconcile drift
 Check `--from` (must be the first day with fills), that the range ends before today, and that no days failed to download (the script lists empty days). If drift persists with a correct range, the `builderRewards` semantics may have changed; compare against the claim before/after numbers.
 
+### The local terminal service (MMDS) is down
+Unrelated to fees: the always-on bridge that serves `dist/` and `/api` for the
+[mmds adapter](../examples/mmds-adapter/README.md). `npm run service:status` prints
+the NSSM state and the body of `GET /api/health`, which says which half is broken —
+`upstream.ok` false is the market-data service on `:8003`, not this one. Logs:
+`%PROGRAMDATA%\OpenCharts\OpenCharts.log` (rotated at 10 MB). `npm run service:restart`
+restarts it; config lives in the service's environment, never in a file it reads.
+
+If the process is up and healthy locally but every request through a tunnel or
+domain comes back `400 bad_host`, the guard is refusing a `Host` header it has
+never been told about — the detail names both the header and the knob. Fix it by
+re-running the installer from a shell where the name is set (it rewrites
+`AppEnvironmentExtra` wholesale, so never `nssm set` that key on its own):
+
+```powershell
+$env:ALLOWED_HOSTS = "charts.example.com"; npm run service:install
+```
+
+See
+[Reaching it from another machine](../examples/mmds-adapter/README.md#reaching-it-from-another-machine).
+
 ## 7. Key handling checklist
 
 - Dedicated key, hardware wallet if possible, never in `.env` files or in the front-end bundle (`VITE_*` is public).

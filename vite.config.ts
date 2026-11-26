@@ -77,8 +77,11 @@ export default defineConfig({
   server: {
     port: 5173,
     proxy: {
+      // The dev server has no market data of its own. `npm run dev:mmds` points
+      // this at the local bridge (127.0.0.1:4173), which also carries the SSE
+      // tick stream; the default is the legacy demo backend.
       "/api": {
-        target: "http://localhost:3000",
+        target: process.env.API_TARGET ?? "http://localhost:3000",
         changeOrigin: true,
       },
       "/ws": {

@@ -16,10 +16,12 @@ import { Terminal } from "./terminal/Terminal.tsx";
  *  - `VITE_ADAPTER=hyperliquid`, or no `VITE_ADAPTER` with `VITE_HL_BUILDER_ADDRESS`
  *    set: the Hyperliquid broker (live markets, real wallet, real orders).
  *  - `VITE_ADAPTER=binance`: the live-market-data example from examples/binance-adapter.
+ *  - `VITE_ADAPTER=mmds`: the local market-data bridge in `server/`, from
+ *    examples/mmds-adapter. This is what the Windows service is built with.
  *  - `VITE_ADAPTER=demo`, or nothing configured: the bundled demo data.
  *
- * The Hyperliquid and Binance code is loaded lazily, so neither reaches the
- * default (demo) bundle.
+ * The Hyperliquid and paper-backend code is loaded lazily, so none of it reaches
+ * the default (demo) bundle.
  */
 
 const choice = chooseAdapter(import.meta.env);
@@ -34,22 +36,30 @@ function Loading() {
   );
 }
 
-function BinanceOrDemo() {
-  const wantsBinance = choice === "binance";
+/**
+ * The paper backends: live prices from someone else's feed, demo trading.
+ * Lazy, so neither reaches the default bundle.
+ */
+const PAPER_ADAPTERS = {
+  binance: () =>
+    import("../examples/binance-adapter/binance-adapter.ts").then((m) => m.createBinancePaperAdapter()),
+  mmds: () => import("../examples/mmds-adapter/mmds-adapter.ts").then((m) => m.createMmdsPaperAdapter()),
+};
+
+function PaperOrDemo({ paper }: { paper: "binance" | "mmds" | null }) {
   const [adapter, setAdapter] = useState<OpenChartsAdapter | null>(() =>
-    wantsBinance ? null : createDemoAdapter(),
+    paper ? null : createDemoAdapter(),
   );
 
   useEffect(() => {
-    if (!wantsBinance) return;
-    import("../examples/binance-adapter/binance-adapter.ts")
-      .then(({ createBinancePaperAdapter }) => createBinancePaperAdapter())
+    if (!paper) return;
+    PAPER_ADAPTERS[paper]()
       .then(setAdapter)
       .catch((err: unknown) => {
-        console.error("[opencharts] failed to load the Binance adapter; using the demo", err);
+        console.error(`[opencharts] failed to load the ${paper} adapter; using the demo`, err);
         setAdapter(createDemoAdapter());
       });
-  }, [wantsBinance]);
+  }, [paper]);
 
   if (!adapter) return null;
   return (
@@ -67,5 +77,5 @@ export function Root() {
       </Suspense>
     );
   }
-  return <BinanceOrDemo />;
+  return <PaperOrDemo paper={choice === "binance" || choice === "mmds" ? choice : null} />;
 }

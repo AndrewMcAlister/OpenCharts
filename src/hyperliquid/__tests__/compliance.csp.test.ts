@@ -44,7 +44,7 @@ describe("csp", () => {
 
   it("public/_headers matches the generated default (no drift)", () => {
     const body = publicHeaders
-      .split("\n")
+      .split(/\r?\n/) // git checks the file out with CRLF on Windows; the generator emits LF
       .filter((l) => !l.startsWith("#"))
       .join("\n");
     expect(body.trim()).toBe(buildHeadersFile().trim());

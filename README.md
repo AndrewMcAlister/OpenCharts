@@ -31,6 +31,7 @@ Advanced charting · full drawing-tool suite · 8 indicators · session replay �
 - [Refreshing the bundled market data](#refreshing-the-bundled-market-data)
 - [Integrating OpenCharts](#integrating-opencharts)
 - [Hyperliquid broker](#hyperliquid-broker)
+- [Running against a local market-data service](#running-against-a-local-market-data-service)
 - [Adding instruments](#adding-instruments)
 - [Configuration](#configuration)
 - [Scripts](#scripts)
@@ -779,6 +780,46 @@ nothing. The Hyperliquid adapter is not part of the npm package's core entry; on
   outside their usual hours: trading stays available, but the price follows an oracle that can be stale.
 - Sample-data panels (news, calendar) and the simulated depth ladder are not shown.
 
+## Running against a local market-data service
+
+Some boxes own their market data: a local service holds the vendor connection, the
+entitlements and the bill, and answers REST on loopback. OpenCharts ships a bridge
+for that shape — [`server/`](server) plus
+[`examples/mmds-adapter`](examples/mmds-adapter) — wired to the McTrader Market Data
+Service (MMDS) on `127.0.0.1:8003`, which serves US and Australian equities here.
+
+```bash
+npm run build:mmds
+npm run service        # http://127.0.0.1:4173 — built terminal and /api, one origin
+```
+
+One Node process, one port. It binds loopback by default, because every chart
+frame it serves costs metered vendor units; publishing it to a tunnel or a LAN is
+two environment variables, covered in
+[the adapter's README](examples/mmds-adapter/README.md#reaching-it-from-another-machine).
+On Windows, NSSM registers it so it comes back after a reboot and after a crash:
+
+```bash
+npm run service:install   # from an elevated prompt
+npm run service:status
+```
+
+Why a server at all, in a project that is otherwise backend-free: the vendor is
+**metered**, so the budget belongs in one process rather than in whichever pane
+happens to be open; it has **no push feed**, so the bridge pumps quotes and hands
+them to the browser as Server-Sent Events; and the vendor's own entitlements stay
+where they belong, inside the market-data service — a browser bundle grants nothing. The browser half is one file
+(`examples/mmds-adapter/mmds-adapter.ts`), and it doubles as a worked example of
+pointing the terminal at a REST backend you run yourself.
+
+`VITE_ADAPTER=mmds` boots the terminal against it, with the bundled paper engine
+behind the prices — that is all `build:mmds` does. The server's own knobs (timeouts,
+the retry lane, cache TTLs, which frames may fetch) are process environment
+variables, listed in [`.env.example`](.env.example) and read by
+`server/config.mjs`. They are deliberately not `VITE_*`: none of them belong in a
+browser bundle. See [examples/mmds-adapter/README.md](examples/mmds-adapter/README.md)
+for the frames, the universe file and the cost model.
+
 ## Adding instruments
 
 Demo instruments are defined in `src/services/demo/instruments.ts` (currently
@@ -794,8 +835,13 @@ Everything works with no configuration. Optional environment variables:
 
 | Variable | Effect |
 | --- | --- |
-| `VITE_ADAPTER` | `binance` runs against live Binance prices, `hyperliquid` runs the [Hyperliquid broker](#hyperliquid-broker), `demo` forces the bundled demo |
-| `VITE_API_URL` | Base URL used by the legacy HTTP client in `src/services/api/` |
+| `VITE_ADAPTER` | `binance` runs against live Binance prices, `hyperliquid` runs the [Hyperliquid broker](#hyperliquid-broker), `mmds` runs against [a local market-data service](#running-against-a-local-market-data-service), `demo` forces the bundled demo |
+| `VITE_API_URL` | Base URL used by the legacy HTTP client in `src/services/api/`, and by the `mmds` adapter to reach its bridge (default: same-origin `/api`) |
+
+The service that feeds an `mmds` build is configured with process environment
+variables — `MMDS_*`, `TICK_*`, `HOST`, `PORT` — never `VITE_*`, because none of
+them belong in a browser bundle. [`.env.example`](.env.example) lists them with
+their defaults.
 
 **OpenCharts ships no analytics or telemetry.** Nothing leaves the browser
 except the requests your adapter makes, and the TradingView embeds below.
@@ -810,11 +856,18 @@ network requests. Drop those components if you want a strictly offline build.
 | --- | --- |
 | `npm run dev` | Start the Vite dev server |
 | `npm run dev:ci` | Dev server bound to `0.0.0.0:5173` |
+| `npm run dev:mmds` | Dev server with `VITE_ADAPTER=mmds`, `/api` proxied to the local bridge |
 | `npm run build` | Production build to `dist/` |
+| `npm run build:mmds` | Production build with `VITE_ADAPTER=mmds` baked in |
 | `npm run check:size` | Fail if the first-load payload exceeds its budget (run after `build`) |
 | `npm run build:lib` | Build the npm package into `dist-lib/` (fails if any CSS escapes the scope) |
 | `npm run check:package` | Verify the package matches its `exports` (run after `build:lib`) |
 | `npm run preview` | Preview the production build |
+| `npm run service` | Run the bridge in the foreground: serves `dist/` plus `/api` on `127.0.0.1:4173` |
+| `npm run service:install` | Register it as a Windows service with NSSM (elevated), start it, print the log path |
+| `npm run service:status` | NSSM state plus `GET /api/health` — symbols, upstream, pump, cache |
+| `npm run service:start` / `:stop` / `:restart` | Control the registered service |
+| `npm run service:remove` | Stop and unregister (logs are left on disk) |
 | `npm run typecheck` | Type-check the project with `tsc` |
 | `npm run test` | Run the Vitest unit tests |
 | `npm run test:watch` | Run tests in watch mode |

@@ -11,3 +11,5 @@ playwright-report
 test-results
 dist-lib
 *.tgz
+# Scratch for the local market-data service: vendor probes and captured logs.
+.service/

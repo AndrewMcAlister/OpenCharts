@@ -69,8 +69,18 @@ vi.mock("../mmds.mjs", async (importOriginal) => {
 /** The classes MMDS accepts, copied from its own error text. */
 const knownClasses = new Set(["rates", "index", "commodity", "crypto", "fx", "futures"]);
 
-const { __resetRegistryForTests, assetClassOf, keyOf, listAll, markets, parseSymbol, registryStats, resolve, tickSizeOf } =
-  await import("../registry.mjs");
+const {
+  __resetRegistryForTests,
+  assetClassOf,
+  keyOf,
+  listAll,
+  markets,
+  parseSymbol,
+  registryStats,
+  resolve,
+  searchSymbols,
+  tickSizeOf,
+} = await import("../registry.mjs");
 
 beforeEach(() => {
   calls = [];
@@ -211,6 +221,48 @@ describe("resolve", () => {
   });
 });
 
+describe("searchSymbols", () => {
+  it("returns every venue that prices a bare code, default market first", async () => {
+    // The bug this exists for: `gdx` is a US ETF and an ASX one at a different price.
+    // A single answer would silently chart whichever market happened to be default.
+    const matches = await searchSymbols("gdx");
+    expect(matches.map((s) => [s.name, s.country, s.currency])).toEqual([
+      ["GDX", "US", "USD"],
+      ["GDX.AU", "AU", "AUD"],
+    ]);
+  });
+
+  it("scopes an explicitly suffixed code to the market it names", async () => {
+    expect((await searchSymbols("gdx.au")).map((s) => s.name)).toEqual(["GDX.AU"]);
+    expect((await searchSymbols("gdx.us")).map((s) => s.name)).toEqual(["GDX"]);
+  });
+
+  it("finds a bare code that only one venue prices, so it can open directly", async () => {
+    expect((await searchSymbols("cba")).map((s) => s.name)).toEqual(["CBA.AU"]);
+  });
+
+  it("answers empty when no venue prices the code, and for no code at all", async () => {
+    expect(await searchSymbols("NOPE")).toEqual([]);
+    expect(await searchSymbols("  ")).toEqual([]);
+  });
+
+  it("fails instead of reporting a partial list when a market cannot be asked", async () => {
+    // With US down and AU still answering, GDX.AU exists — but returning it alone
+    // would make the list look complete while silently hiding the US listing.
+    const { getPrice, MmdsError } = await import("../mmds.mjs");
+    getPrice.mockRejectedValueOnce(new MmdsError("/price", 0, { error: "unreachable: ECONNREFUSED" }));
+
+    await expect(searchSymbols("gdx")).rejects.toThrow(/unreachable/);
+  });
+
+  it("does not ask twice for the same search", async () => {
+    await searchSymbols("GDX");
+    const spent = calls.length;
+    await searchSymbols("gdx");
+    expect(calls.length).toBe(spent);
+  });
+});
+
 describe("instruments that are not shares", () => {
   it("charts a series the price endpoint refuses but the bar endpoint serves", async () => {
     // US10Y, the US 10-year yield: `unpriced` on /price, no row in /screener, and
@@ -283,6 +335,16 @@ describe("listAll", () => {
     // sixty-row watchlist billed sixty times would make opening the panel a spend.
     expect(calls.filter((c) => c[0] === "screener")).toHaveLength(2);
     expect(list.map((s) => s.id).sort()).toEqual(["AAPL", "CBA", "MSFT", "QAN"]);
+  });
+
+  it("gives every seed row its own readable name", async () => {
+    const list = await listAll();
+    const names = list.map((s) => s.name);
+
+    // The ASX rows are suffixed even though they were seeded bare, or the watchlist
+    // would offer `CBA` as a name that resolves to a different market's instrument.
+    expect(names).toEqual(expect.arrayContaining(["AAPL", "CBA.AU", "QAN.AU"]));
+    expect(new Set(names).size).toBe(names.length);
   });
 
   it("adds what was resolved since, without duplicating the seed", async () => {

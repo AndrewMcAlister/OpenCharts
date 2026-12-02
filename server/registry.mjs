@@ -93,12 +93,17 @@ export function parseSymbol(input, defaultCountry = config.defaultCountry) {
   return { id: bare, country, key: `${bare}@${country}`, suffixed: Boolean(match) };
 }
 
-/** A contract-shaped record for one ticker in one market. */
-function record(id, country, meta = {}) {  const terms = { tickSize: 0.01, currency: country, sessionTimezone: zoneOf(country), tradingHours: [], ...(TERMS[country] ?? {}) };
+/**
+ * A contract-shaped record for one ticker in one market. `name` is the canonical,
+ * addressable spelling: bare in the deployment's own market, suffixed in any other,
+ * so `CBA` and `CBA.AU` can never collapse into one row.
+ */
+function record(id, country, meta = {}) {
+  const terms = { tickSize: 0.01, currency: country, sessionTimezone: zoneOf(country), tradingHours: [], ...(TERMS[country] ?? {}) };
   const tickSize = Number(meta.tickSize) > 0 ? Number(meta.tickSize) : terms.tickSize;
   return {
     id,
-    name: meta.suffix ? `${id}.${country}` : id,
+    name: country !== config.defaultCountry ? `${id}.${country}` : id,
     displayName: meta.name || id,
     category: meta.category || `${country} Equity`,
     contractSize: 1,
@@ -240,9 +245,18 @@ async function describeOne(id, country) {
 const resolved = new Map(); // key -> { record, expires } | null
 const inflight = new Map(); // key -> promise
 const failures = new Map(); // key -> epoch ms of the last refusal
+/**
+ * Why a key has no record. `failures` only remembers that a question was asked,
+ * which is enough for a chart — but search has to answer for every venue, and an
+ * outage in one market is not the same as that market saying "not listed".
+ */
+const failureReasons = new Map(); // key -> Error
 
 /** A symbol that does not price is retried for a minute, not on every paint. */
 const NEGATIVE_TTL_MS = 60_000;
+
+/** A 404 is an answer from the market, not a failure to reach it. */
+const isRefusal = (error) => error instanceof MmdsError && error.status === 404;
 
 function seedRecords() {
   return listSymbols().map((s) => record(s.id, s.country, { name: s.displayName, category: s.category, tickSize: s.tickSize, exchange: s.exchange }));
@@ -276,7 +290,7 @@ export async function resolve(input) {
       // a miss by leaving the code out, which is indistinguishable from a response
       // whose shape nobody expected.
       const quote = await getPrice(id, country).catch((error) => {
-        if (error instanceof MmdsError && error.status === 404) return null;
+        if (isRefusal(error)) return null;
         throw error;
       });
       const price = Number(quote?.price);
@@ -295,17 +309,15 @@ export async function resolve(input) {
         tickSize: known?.tickSize ?? tickSizeFor(assetClass, price),
         exchange: about?.exchange ?? known?.exchange,
         assetClass,
-        // A bare ticker asked for in a non-default market still needs the suffix
-        // to be addressable again; in its own market the bare form is what the
-        // vendor itself echoes back.
-        suffix: country !== config.defaultCountry ? true : Boolean(parsed.suffix),
       });
       resolved.set(key, { record: rec, expires: Date.now() + config.symbolResolveTtlMs });
       failures.delete(key);
+      failureReasons.delete(key);
       return rec;
     } catch (error) {
       failures.set(key, Date.now());
-      if (config.log && !(error instanceof MmdsError && error.status === 404)) {
+      failureReasons.set(key, error);
+      if (config.log && !isRefusal(error)) {
         console.warn(`[registry] ${key} unresolved: ${error?.message}`);
       }
       return null;
@@ -316,6 +328,52 @@ export async function resolve(input) {
 
   inflight.set(key, work);
   return work;
+}
+
+/**
+ * Every market's listing of a typed code, default market first.
+ *
+ * `resolve` names one market because a price request has to. A person typing a
+ * code has not named one, and `GDX` is both a US ETF and an ASX one at a different
+ * price. Answering with the default listing alone would silently chart the wrong
+ * instrument, so this asks every market and returns all that price it. An
+ * explicitly suffixed query stays scoped to the market it names.
+ *
+ * Empty means nowhere prices it — never that the code is merely absent from one
+ * market. `null`/`undefined` input is no question at all, also answered empty.
+ */
+export async function searchSymbols(input) {
+  const text = String(input || "").trim().toUpperCase();
+  const parsed = parseSymbol(text);
+  if (!parsed) return [];
+
+  // `.AU` names a market; an unknown suffix such as `BRK.B` is part of the code.
+  const scoped = text.endsWith(`.${parsed.country}`);
+  const countries = scoped
+    ? [parsed.country]
+    : [config.defaultCountry, ...markets().filter((country) => country !== config.defaultCountry)];
+
+  const asked = countries.map((country) => ({
+    key: `${parsed.id}@${country}`,
+    // A bare spelling means the default market; every other market has to be
+    // spelled out or `resolve` would read it as the default too.
+    spelling: country === config.defaultCountry ? parsed.id : `${parsed.id}.${country}`,
+  }));
+  const found = await Promise.all(asked.map(({ spelling }) => resolve(spelling)));
+
+  // A market we could not reach means this is not "every venue": answering with
+  // whichever markets replied would look exactly like a complete list.
+  const unreachable = asked
+    .map(({ key }) => failureReasons.get(key))
+    .find((error) => error && !isRefusal(error));
+  if (unreachable) throw unreachable;
+
+  const seen = new Set();
+  return found.filter((record) => {
+    if (!record || seen.has(record.name)) return false;
+    seen.add(record.name);
+    return true;
+  });
 }
 
 /** Resolved-only view, for code that must not trigger a vendor call. */
@@ -400,6 +458,7 @@ export function __resetRegistryForTests() {
   resolved.clear();
   inflight.clear();
   failures.clear();
+  failureReasons.clear();
   descriptions.clear();
   seedRequested = new Set();
 }

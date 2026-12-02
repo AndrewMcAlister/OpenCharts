@@ -15,8 +15,12 @@ import type { Symbol } from "../../services/schemas.ts";
  * So this asks a question and waits for its answer before switching the chart. The
  * states exist because the outcomes genuinely differ:
  *
- *   - `resolved`  — the instrument exists, the chart is on it;
- *   - `not_found` — nothing by that name here, with what was close instead;
+ *   - `resolved`  — one instrument exists, the chart is on it;
+ *   - `ambiguous` — more than one venue prices the code, so nothing is charted until
+ *                   the user says which one. `GDX` is a US ETF and an ASX one at a
+ *                   different price; opening either by default silently charts an
+ *                   instrument nobody chose;
+ *   - `not_found` — nothing by that name anywhere, with what was close instead;
  *   - `failed`    — could not ask (service down, no adapter). Not evidence of absence.
  *
  * The last two are the reason for the split. A market-data service that is not
@@ -35,6 +39,8 @@ export type SymbolOpenState =
     { kind: "resolving"; symbol: string }
   | /** Charted. Holds the name actually opened, which may differ from what was typed. */
     { kind: "resolved"; symbol: string; note?: string }
+  | /** Priced on more than one venue. Nothing is charted until `openMatch` is called. */
+    { kind: "ambiguous"; symbol: string; matches: Symbol[] }
   | /** Asked properly and there is no such instrument. `candidates` are near misses. */
     { kind: "not_found"; symbol: string; candidates: string[]; hint?: string }
   | /** Could not find out. Says so rather than pretending the ticker is bad. */
@@ -49,6 +55,8 @@ export interface UseSymbolOpen {
    * second press of the same symbol while resolving does nothing.
    */
   open: (typed: string) => Promise<void>;
+  /** Chart one of the venues offered by an `ambiguous` answer. */
+  openMatch: (match: Symbol) => void;
   /** Drop any message, for when the user starts typing again. */
   clear: () => void;
 }
@@ -75,6 +83,25 @@ export function useSymbolOpen(onSymbolChange: (symbol: string) => void): UseSymb
     setState({ kind: "idle" });
   }, [clearTimers]);
 
+  /**
+   * Chart one of the venues an `ambiguous` answer offered. The record's `name` is
+   * the identity to open — the server spells it canonically (`GDX`, `GDX.AU`) — while
+   * the line under the box uses the market-qualified label, because a bare `GDX` next
+   * to `GDX.AU` would otherwise read like the same instrument twice.
+   */
+  const openMatch = useCallback(
+    (match: Symbol) => {
+      const name = match.name;
+      if (!name) return;
+      // A search still in flight must not report a different answer after this choice.
+      seq.current += 1;
+      clearTimers();
+      onSymbolChange(name);
+      setState({ kind: "resolved", symbol: venueLabel(match) });
+    },
+    [clearTimers, onSymbolChange],
+  );
+
   const open = useCallback(
     async (typed: string) => {
       const symbol = typed.trim().toUpperCase();
@@ -91,18 +118,23 @@ export function useSymbolOpen(onSymbolChange: (symbol: string) => void): UseSymb
 
       // Read through `api` rather than destructuring it: callers mock that module, and a
       // captured reference would keep the real implementation for the life of the mount.
-      let resolved: Symbol | null | false;
+      const search = api.searchSymbols;
+      const resolve = api.resolveSymbol;
+      if (!search && !resolve) {
+        // No way to ask. Chart it anyway — a fixed-universe adapter has already said
+        // what it has, and inventing a failure here would block the demo entirely.
+        onSymbolChange(symbol);
+        if (mine === seq.current) setState({ kind: "resolved", symbol, note: "not verified" });
+        return;
+      }
+
+      setState({ kind: "resolving", symbol });
+
+      // The multi-venue question comes first. A single-symbol lookup names one market,
+      // and `GDX` exists in two; asking it first is what used to collapse the answer.
+      let found: Symbol[] | false;
       try {
-        const resolve = api.resolveSymbol;
-        if (!resolve) {
-          // No way to ask. Chart it anyway — a fixed-universe adapter has already said
-          // what it has, and inventing a failure here would block the demo entirely.
-          onSymbolChange(symbol);
-          if (mine === seq.current) setState({ kind: "resolved", symbol, note: "not verified" });
-          return;
-        }
-        setState({ kind: "resolving", symbol });
-        resolved = await resolve(symbol);
+        found = search ? await search(symbol) : false;
       } catch (error) {
         if (mine !== seq.current) return;
         // The question could not be asked. Deliberately not `not_found`.
@@ -116,32 +148,89 @@ export function useSymbolOpen(onSymbolChange: (symbol: string) => void): UseSymb
 
       if (mine !== seq.current) return;
 
-      if (resolved === false) {
-        // An adapter that cannot check is not a refusal: open it and let the chart be
-        // the judge, rather than reporting something unproven as missing.
-        onSymbolChange(symbol);
-        setState({ kind: "resolved", symbol, note: "not verified" });
+      if (found === false) {
+        // No search in this adapter: fall back to the single-symbol lookup. `false`
+        // from that one is still not a refusal; opening unverified lets the chart judge.
+        if (!resolve) {
+          onSymbolChange(symbol);
+          setState({ kind: "resolved", symbol, note: "not verified" });
+          return;
+        }
+
+        let resolved: Symbol | null | false;
+        try {
+          resolved = await resolve(symbol);
+        } catch (error) {
+          if (mine !== seq.current) return;
+          setState({
+            kind: "failed",
+            symbol,
+            reason: error instanceof Error ? error.message : "the market-data service did not answer",
+          });
+          return;
+        }
+
+        if (mine !== seq.current) return;
+
+        if (resolved === false) {
+          // An adapter that cannot check is not a refusal: open it and let the chart be
+          // the judge, rather than reporting something unproven as missing.
+          onSymbolChange(symbol);
+          setState({ kind: "resolved", symbol, note: "not verified" });
+          return;
+        }
+
+        if (resolved === null) {
+          // The source was asked and said no. Switching the chart to a code it does not
+          // recognise would replace a working chart with an empty one on evidence that
+          // this one is worse than keeping the old — so nothing is opened here.
+          setState({ kind: "not_found", symbol, candidates: [] });
+          return;
+        }
+
+        // The record's own name wins: `gdx.au` resolves to `GDX.AU`, and selecting the
+        // typed spelling would leave a second, differently-cased instrument in the store.
+        const name = resolved.name || symbol;
+        onSymbolChange(name);
+        setState({ kind: "resolved", symbol: name });
         return;
       }
 
-      if (resolved === null) {
-        // The source was asked and said no. Switching the chart to a code it does not
-        // recognise would replace a working chart with an empty one on evidence that
-        // this one is worse than keeping the old — so nothing is opened here.
+      if (found.length === 0) {
         setState({ kind: "not_found", symbol, candidates: [] });
         return;
       }
 
-      // The record's own name wins: `gdx.au` resolves to `GDX.AU`, and selecting the
-      // typed spelling would leave a second, differently-cased instrument in the store.
-      const name = resolved.name || symbol;
-      onSymbolChange(name);
-      setState({ kind: "resolved", symbol: name });
+      if (found.length === 1) {
+        // One venue is not a choice. Open its canonical spelling directly, so a typed
+        // `gdx` with only one listing still behaves like a single-symbol lookup.
+        const only = found[0]!;
+        const name = only.name || symbol;
+        onSymbolChange(name);
+        setState({ kind: "resolved", symbol: name });
+        return;
+      }
+
+      // Two listings, two instruments, two prices. Show both and wait for a pick.
+      setState({ kind: "ambiguous", symbol, matches: found });
     },
     [clearTimers, onSymbolChange],
   );
 
-  return { state, busy: state.kind === "resolving", open, clear };
+  return { state, busy: state.kind === "resolving", open, openMatch, clear };
+}
+
+/**
+ * A record's market-qualified label for a list of venues: `GDX` in the US and
+ * `GDX.AU` on the ASX become `GDX.US` and `GDX.AU`, so the two rows are visibly
+ * different instruments. The record's `name` remains the identity to open; this is
+ * only what the user reads.
+ */
+export function venueLabel(symbol: Pick<Symbol, "name" | "country">): string {
+  const name = symbol.name || "";
+  const country = (symbol.country || "").trim().toUpperCase();
+  if (!country) return name;
+  return name.toUpperCase().endsWith(`.${country}`) ? name : `${name}.${country}`;
 }
 
 /**

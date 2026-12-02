@@ -1,7 +1,8 @@
 import { useEffect, useRef } from "react";
 import { ArrowRight, Loader2 } from "lucide-react";
 import { cn } from "../../lib/utils.ts";
-import type { SymbolOpenState } from "./useSymbolOpen.ts";
+import type { Symbol } from "../../services/schemas.ts";
+import { venueLabel, type SymbolOpenState } from "./useSymbolOpen.ts";
 
 /**
  * The button beside a symbol box, and the line that says what happened.
@@ -59,11 +60,13 @@ export function SymbolOpenButton({ state, disabled, onPress, className }: Symbol
       ? "Checking"
       : state.kind === "resolved"
         ? "Opened"
-        : state.kind === "not_found"
-          ? "Not found"
-          : state.kind === "failed"
-            ? "No answer"
-            : "Open";
+        : state.kind === "ambiguous"
+          ? "Choose"
+          : state.kind === "not_found"
+            ? "Not found"
+            : state.kind === "failed"
+              ? "No answer"
+              : "Open";
 
   return (
     <button
@@ -73,12 +76,19 @@ export function SymbolOpenButton({ state, disabled, onPress, className }: Symbol
       data-state={state.kind}
       onClick={onPress}
       disabled={disabled}
-      title={disabled ? "Type a ticker first" : `Open ${label === "Open" ? "" : label.toLowerCase()} — Enter`}
+      title={
+        disabled
+          ? "Type a ticker first"
+          : state.kind === "ambiguous"
+            ? "Choose a market below"
+            : `Open ${label === "Open" ? "" : label.toLowerCase()} — Enter`
+      }
       aria-label="Open symbol"
       className={cn(
         "flex shrink-0 items-center gap-1 rounded px-2 py-1 text-[11px] font-medium transition-colors",
         "disabled:cursor-not-allowed disabled:opacity-40",
         state.kind === "resolved" && "bg-emerald-600/25 text-emerald-300",
+        state.kind === "ambiguous" && "bg-amber-600/25 text-amber-300",
         state.kind === "not_found" && "bg-amber-600/25 text-amber-300",
         state.kind === "failed" && "bg-red-600/25 text-red-300",
         (state.kind === "idle" || state.kind === "pressed") && "bg-secondary text-foreground hover:bg-primary/20",
@@ -99,6 +109,8 @@ export interface SymbolOpenStatusProps {
   /** US/AU choices — pass only where market suffixes mean something. */
   onPickMarket?: (suffix: string) => void;
   onPickCandidate?: (symbol: string) => void;
+  /** Venue choices for an `ambiguous` answer. Without it they are shown, not clickable. */
+  onPickMatch?: (symbol: Symbol) => void;
 }
 
 /**
@@ -106,7 +118,13 @@ export interface SymbolOpenStatusProps {
  * failure is about the text still sitting in the box, and a toast expires while it
  * is being read.
  */
-export function SymbolOpenStatus({ state, candidates = [], onPickMarket, onPickCandidate }: SymbolOpenStatusProps) {
+export function SymbolOpenStatus({
+  state,
+  candidates = [],
+  onPickMarket,
+  onPickCandidate,
+  onPickMatch,
+}: SymbolOpenStatusProps) {
   if (state.kind === "idle" || state.kind === "pressed" || state.kind === "resolving") return null;
 
   if (state.kind === "resolved") {
@@ -115,6 +133,30 @@ export function SymbolOpenStatus({ state, candidates = [], onPickMarket, onPickC
         {state.symbol}
         {state.note ? ` — ${state.note}` : ""}
       </p>
+    );
+  }
+
+  if (state.kind === "ambiguous") {
+    return (
+      <div data-testid="symbol-open-status" className="px-1 pt-1 text-[10px] leading-snug text-muted-foreground">
+        <p>
+          &ldquo;{state.symbol}&rdquo; is priced on more than one venue. Pick the one to chart:
+        </p>
+        <p className="mt-1 flex flex-wrap items-center gap-1">
+          {state.matches.map((match) => (
+            <button
+              key={match.name}
+              type="button"
+              data-testid={`symbol-match-${match.name}`}
+              onClick={() => onPickMatch?.(match)}
+              disabled={!onPickMatch}
+              className="rounded bg-secondary px-1.5 py-0.5 text-foreground hover:bg-primary/20 disabled:cursor-default disabled:hover:bg-secondary"
+            >
+              {venueLabel(match)}
+            </button>
+          ))}
+        </p>
+      </div>
     );
   }
 

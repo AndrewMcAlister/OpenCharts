@@ -160,6 +160,36 @@ describe("createMmdsMarketData", () => {
     expect(calls).toHaveLength(2);
   });
 
+  it("returns every venue the bridge found, in the order it was given", async () => {
+    const us = { ...UNIVERSE[0]!, name: "GDX", country: "US" };
+    const au = { ...UNIVERSE[0]!, name: "GDX.AU", country: "AU", currency: "AUD" };
+    const calls = routeApi({
+      "/api/search": () => jsonResponse({ query: "gdx", matches: [us, au] }),
+    });
+
+    const matches = await createMmdsMarketData().searchSymbols("gdx");
+
+    // Two rows, not one: collapsing here would undo the server's fan-out.
+    expect(matches.map((s) => s.name)).toEqual(["GDX", "GDX.AU"]);
+    expect(calls).toEqual(["/api/search?q=gdx"]);
+  });
+
+  it("fails loudly when search answers without a matches array", async () => {
+    routeApi({ "/api/search": () => jsonResponse({ query: "GDX" }) });
+
+    await expect(createMmdsMarketData().searchSymbols("GDX")).rejects.toThrow(
+      "/api/search returned no matches array",
+    );
+  });
+
+  it("keeps a search outage distinguishable from an unknown symbol", async () => {
+    routeApi({ "/api/search": () => jsonResponse({ error: "market_data_unavailable" }, 502) });
+
+    // The hook shows "service unreachable" for a throw and "not found" for `[]`;
+    // swallowing the failure here would mislabel an outage as a typo.
+    await expect(createMmdsMarketData().searchSymbols("GDX")).rejects.toThrow("/api/search -> HTTP 502");
+  });
+
   it("quotes the tick straddling the last price, and survives a missing quote", async () => {
     routeApi({
       "/api/quote": (url) =>

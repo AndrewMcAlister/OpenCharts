@@ -13,6 +13,10 @@ vi.hoisted(() => {
   process.env.LOG = "0";
   process.env.MMDS_SYMBOLS_FILE = "server/__tests__/fixtures/universe.json";
   process.env.MMDS_TIMEFRAME_FALLBACK = "";
+  // The production lane pauses a second between bar calls so the vendor's store
+  // cannot deadlock with itself. A code no market prices costs one probe per asset
+  // class per market, which would put every such test over its budget.
+  process.env.MMDS_FETCH_GAP_MS = "0";
   // The fixture's AU names are the interesting case: bare tickers mean US, so a
   // test that wants CBA has to spell it. Left default otherwise, resolution would
   // look up CBA in the wrong market and the fake vendor would answer anyway.
@@ -29,6 +33,8 @@ const toBrowser = globalThis.fetch; // the real fetch, for talking to the servic
 
 /** Every call the bridge made upstream, so "did not spend a vendor unit" is checkable. */
 let vendorCalls = [];
+/** When true, the fake service behaves like a socket that cannot be reached. */
+let vendorDown = false;
 
 const vendorResponses = {
   "/healthz": { status: "ok", vendor_configured: true, version: "0.1.0" },
@@ -91,6 +97,7 @@ async function vendor(url, init) {
   // The query is kept: `max_age_seconds` is what decides whether a read costs the
   // vendor anything, so it belongs in every cost assertion.
   vendorCalls.push({ pathname: pathname + search, body });
+  if (vendorDown) throw new TypeError("fetch failed");
   if (pathname === "/screener") {
     // Answer only the codes this fixture knows about, so an unpriced ticker still
     // looks unpriced rather than gaining a name from nowhere. `in` must carry an
@@ -224,6 +231,7 @@ afterAll(async () => {
 
 beforeEach(() => {
   vendorCalls = [];
+  vendorDown = false;
   // Resolution caches what it learns for hours; without this, one test's symbol
   // answers another's and "did it ask the vendor?" means nothing.
   __resetRegistryForTests();
@@ -268,7 +276,10 @@ describe("/api/symbols", () => {
 
     expect(body.symbols.map((s) => s.id).sort()).toEqual(["AAPL", "CBA", "MSFT", "QAN"]);
     expect(byId.AAPL).toMatchObject({ name: "AAPL", currency: "USD", sessionTimezone: "America/New_York" });
-    expect(byId.CBA).toMatchObject({ currency: "AUD", sessionTimezone: "Australia/Sydney" });
+    // Seeded in the other market, so its wire name carries the suffix it would need to
+    // be asked for again. A bare `CBA` means the US default market and is a different
+    // instrument; the watchlist must not offer the ambiguous spelling.
+    expect(byId.CBA).toMatchObject({ name: "CBA.AU", currency: "AUD", sessionTimezone: "Australia/Sydney" });
     expect(byId.QAN.tickSize).toBe(0.02); // per-symbol override wins over the market default
     expect(byId.CBA.tradingHours[0]).toMatchObject({ dayOfWeek: 1, openTime: "10:00" });
   });
@@ -330,6 +341,46 @@ describe("/api/resolve", () => {
     const afterFirst = vendorCalls.length;
     await resolve("GDX");
     expect(vendorCalls.length).toBe(afterFirst);
+  });
+});
+
+describe("/api/search", () => {
+  const search = async (q) => {
+    const res = await get(`/api/search?q=${encodeURIComponent(q)}`);
+    return { status: res.status, body: await res.json() };
+  };
+
+  it("lists every venue that prices a bare code instead of picking the default", async () => {
+    const { status, body } = await search("gdx");
+
+    expect(status).toBe(200);
+    expect(body.query).toBe("gdx");
+    expect(body.matches.map((s) => [s.name, s.country, s.currency])).toEqual([
+      ["GDX", "US", "USD"],
+      ["GDX.AU", "AU", "AUD"],
+    ]);
+  });
+
+  it("keeps an explicit suffix scoped to that market", async () => {
+    const { body } = await search("gdx.au");
+    expect(body.matches.map((s) => s.name)).toEqual(["GDX.AU"]);
+  });
+
+  it("answers an empty list for a code no market prices, and for no query", async () => {
+    expect((await search("NOPE")).body.matches).toEqual([]);
+    vendorCalls = [];
+    expect((await search("   ")).body.matches).toEqual([]);
+    expect(vendorCalls).toEqual([]); // nothing to ask, so nothing is billed
+  });
+
+  it("reports an outage instead of an empty list when the vendor cannot be reached", async () => {
+    // `[]` is the client's "not found" signal. Answering it while the service is
+    // down would turn an outage into a typo and hide every venue at once.
+    vendorDown = true;
+    const { status, body } = await search("gdx");
+
+    expect(status).toBe(502);
+    expect(body.error).toBe("market_data_unavailable");
   });
 });
 

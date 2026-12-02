@@ -203,6 +203,19 @@ export const api = {
     return resolve.call(getAdapter().marketData, symbol);
   },
 
+  /**
+   * Every venue that prices a typed code, default market first.
+   *
+   * Empty means no market prices it; `false` means the adapter cannot search a
+   * fixed universe, which is not the same as absence. A source that could not be
+   * asked throws, so the caller can say "service unreachable" instead of "not found".
+   */
+  searchSymbols: async (query: string): Promise<Symbol[] | false> => {
+    const search = getAdapter().marketData.searchSymbols;
+    if (!search) return false;
+    return search.call(getAdapter().marketData, query);
+  },
+
   getCandles: async (
     symbol: string,
     timeframe: string,

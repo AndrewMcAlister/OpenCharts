@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { __clearAdapter, setAdapter } from "../../../adapter/registry.ts";
 import type { OpenChartsAdapter } from "../../../adapter/types.ts";
 import type { Symbol as OcSymbol } from "../../../services/schemas.ts";
-import { nearMatches, useSymbolOpen } from "../useSymbolOpen.ts";
+import { nearMatches, useSymbolOpen, venueLabel } from "../useSymbolOpen.ts";
 
 /**
  * What happens when a ticker is typed and Enter pressed.
@@ -15,9 +15,29 @@ import { nearMatches, useSymbolOpen } from "../useSymbolOpen.ts";
  * reporting that as "this ticker does not exist" sends a trader to the wrong vendor.
  */
 
-const record = (name: string): OcSymbol => ({ name } as OcSymbol);
+const record = (name: string, country?: string): OcSymbol => ({
+  id: name.split(".")[0]!,
+  name,
+  ...(country ? { country } : {}),
+  displayName: name,
+  category: "Equity",
+  contractSize: 1,
+  tickSize: 0.01,
+  tickValue: 0.01,
+  marginPercent: 100,
+  maxLeverage: 1,
+  commission: 0,
+  swapLong: 0,
+  swapShort: 0,
+  tradingHoursStart: null,
+  tradingHoursEnd: null,
+  isActive: true,
+});
 
-function useSource(resolveSymbol: ((s: string) => Promise<OcSymbol | null>) | undefined) {
+function useSource(
+  resolveSymbol: ((s: string) => Promise<OcSymbol | null>) | undefined,
+  searchSymbols?: (q: string) => Promise<OcSymbol[]>,
+) {
   setAdapter({
     name: "test",
     marketData: {
@@ -25,6 +45,7 @@ function useSource(resolveSymbol: ((s: string) => Promise<OcSymbol | null>) | un
       getCandles: async () => [],
       subscribe: () => () => undefined,
       ...(resolveSymbol ? { resolveSymbol } : {}),
+      ...(searchSymbols ? { searchSymbols } : {}),
     },
   } as unknown as OpenChartsAdapter);
 }
@@ -54,9 +75,10 @@ describe("useSymbolOpen", () => {
     // nothing" from "the request is slow", which is exactly the report that started this.
     let release: () => void = () => undefined;
     useSource(
+      undefined,
       () =>
         new Promise((resolve) => {
-          release = () => resolve(record("GDX"));
+          release = () => resolve([record("GDX", "US")]);
         }),
     );
     const opened: string[] = [];
@@ -82,6 +104,81 @@ describe("useSymbolOpen", () => {
     const { result } = renderHook(() => useSymbolOpen((s) => void opened.push(s)));
     await press(result, "gdx.au");
     expect(opened).toEqual(["GDX.AU"]);
+  });
+
+  it("offers every venue when a code is priced twice, and charts only the pick", async () => {
+    // The bug: `gdx` is GDX.US and GDX.AU, two ETFs at different prices. A single
+    // answer charted whichever market the server defaulted to without saying so.
+    useSource(undefined, async () => [record("GDX", "US"), record("GDX.AU", "AU")]);
+    const opened: string[] = [];
+    const { result } = renderHook(() => useSymbolOpen((s) => void opened.push(s)));
+
+    await press(result, "gdx");
+
+    if (result.current.state.kind !== "ambiguous") throw new Error("expected two venues");
+    expect(result.current.state.matches.map((m) => venueLabel(m))).toEqual(["GDX.US", "GDX.AU"]);
+    // Nothing is charted while the question is open: picking one for the user is the
+    // failure this test exists for.
+    expect(opened).toEqual([]);
+
+    const us = result.current.state.matches[0]!;
+    act(() => result.current.openMatch(us));
+    expect(opened).toEqual(["GDX"]); // canonical name, not the display label
+    expect(result.current.state).toMatchObject({ kind: "resolved", symbol: "GDX.US" });
+  });
+
+  it("also charts the ASX venue when that is the one chosen", async () => {
+    useSource(undefined, async () => [record("GDX", "US"), record("GDX.AU", "AU")]);
+    const opened: string[] = [];
+    const { result } = renderHook(() => useSymbolOpen((s) => void opened.push(s)));
+    await press(result, "gdx");
+
+    if (result.current.state.kind !== "ambiguous") throw new Error("expected two venues");
+    const au = result.current.state.matches.find((m) => m.name === "GDX.AU")!;
+    act(() => result.current.openMatch(au));
+    expect(opened).toEqual(["GDX.AU"]);
+    expect(result.current.state).toMatchObject({ kind: "resolved", symbol: "GDX.AU" });
+  });
+
+  it("opens a lone venue directly, so a unique code still behaves like Enter", async () => {
+    useSource(undefined, async () => [record("GDX", "US")]);
+    const opened: string[] = [];
+    const { result } = renderHook(() => useSymbolOpen((s) => void opened.push(s)));
+    await press(result, "gdx");
+    expect(opened).toEqual(["GDX"]);
+    expect(result.current.state).toMatchObject({ kind: "resolved", symbol: "GDX" });
+  });
+
+  it("asks the multi-venue question before the single-symbol lookup", async () => {
+    // The collapse was a single-symbol lookup: it names one market and cannot say
+    // there are two. Search must be asked first when the adapter has both.
+    const resolveSymbol = vi.fn(async () => record("COLLAPSED"));
+    useSource(resolveSymbol, async () => [record("GDX", "US"), record("GDX.AU", "AU")]);
+    const { result } = renderHook(() => useSymbolOpen(() => undefined));
+    await press(result, "gdx");
+    expect(resolveSymbol).not.toHaveBeenCalled();
+    expect(result.current.state.kind).toBe("ambiguous");
+  });
+
+  it("reports not_found only when no venue prices the code", async () => {
+    useSource(undefined, async () => []);
+    const opened: string[] = [];
+    const { result } = renderHook(() => useSymbolOpen((s) => void opened.push(s)));
+    await press(result, "NOPE");
+    expect(result.current.state).toMatchObject({ kind: "not_found", symbol: "NOPE" });
+    expect(opened).toEqual([]);
+  });
+
+  it("reports failed — never not_found — when the search could not be asked", async () => {
+    useSource(undefined, async () => {
+      throw new Error("ECONNREFUSED 127.0.0.1:4173");
+    });
+    const { result } = renderHook(() => useSymbolOpen(() => undefined));
+    await press(result, "GDX");
+    expect(result.current.state.kind).toBe("failed");
+    if (result.current.state.kind === "failed") {
+      expect(result.current.state.reason).toMatch(/ECONNREFUSED/);
+    }
   });
 
   it("reports not_found when the source answers null", async () => {
@@ -179,6 +276,14 @@ describe("useSymbolOpen", () => {
       await pending;
     });
     expect(result.current.busy).toBe(false);
+  });
+});
+
+describe("venueLabel", () => {
+  it("qualifies a bare default-market record and leaves a suffixed one alone", () => {
+    expect(venueLabel(record("GDX", "US"))).toBe("GDX.US");
+    expect(venueLabel(record("GDX.AU", "AU"))).toBe("GDX.AU");
+    expect(venueLabel(record("AAPL"))).toBe("AAPL");
   });
 });
 

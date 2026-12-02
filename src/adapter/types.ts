@@ -84,6 +84,19 @@ export interface MarketDataSource {
    */
   resolveSymbol?(symbol: string): Promise<Symbol | null>;
 
+  /**
+   * Every listing of a typed code, default market first.
+   *
+   * A bare code names no market, and `GDX` is both a US ETF and an ASX one at
+   * different prices. Returning one would make the caller chart an instrument the
+   * user did not choose, so return all of them — or an empty array when no market
+   * prices it. An explicitly suffixed query is scoped to the market it names.
+   *
+   * Same failure rule as `resolveSymbol`: throw when the question could not be
+   * asked. Absent means a fixed universe with nothing to search.
+   */
+  searchSymbols?(query: string): Promise<Symbol[]>;
+
   /** Live prices and bar updates. Return an unsubscribe function. */
   subscribe(handler: (event: MarketEvent) => void): Unsubscribe;
 

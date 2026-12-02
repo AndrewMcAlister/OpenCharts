@@ -241,13 +241,16 @@ export function ChartToolbar({
                     <X className="h-4 w-4" />
                   </button>
                 </div>
-                {openSymbol.state.kind === "not_found" || openSymbol.state.kind === "failed" ? (
+                {openSymbol.state.kind === "not_found" ||
+                openSymbol.state.kind === "failed" ||
+                openSymbol.state.kind === "ambiguous" ? (
                   <div className="px-3 pb-2 text-sm">
                     <SymbolOpenStatus
                       state={openSymbol.state}
                       candidates={nearMatches(symbolFilter, symbols.map((s) => s.name))}
                       onPickMarket={pickMarket}
                       onPickCandidate={(name) => void openSymbol.open(name)}
+                      onPickMatch={openSymbol.openMatch}
                     />
                   </div>
                 ) : null}
@@ -305,12 +308,15 @@ export function ChartToolbar({
                   onPress={() => void openSymbol.open(symbolFilter)}
                 />
               </div>
-              {openSymbol.state.kind === "not_found" || openSymbol.state.kind === "failed" ? (
+              {openSymbol.state.kind === "not_found" ||
+              openSymbol.state.kind === "failed" ||
+              openSymbol.state.kind === "ambiguous" ? (
                 <SymbolOpenStatus
                   state={openSymbol.state}
                   candidates={nearMatches(symbolFilter, symbols.map((s) => s.name))}
                   onPickMarket={pickMarket}
                   onPickCandidate={(name) => void openSymbol.open(name)}
+                  onPickMatch={openSymbol.openMatch}
                 />
               ) : null}
               <div className="max-h-60 overflow-y-auto">

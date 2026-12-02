@@ -17,14 +17,16 @@ import { DEMO_SYMBOLS } from "../../src/services/demo/instruments.ts";
  * terminal runs:
  *
  *   GET /api/symbols          instrument universe, including paper terms
+ *   GET /api/resolve          terms for a ticker typed by hand
+ *   GET /api/search           every venue that prices a typed code
  *   GET /api/candles          bars, oldest first, requested window honoured
  *   GET /api/quote            one top-of-book
  *   GET /api/stream           Server-Sent Events: ticks for watched symbols
  *
- * A symbol is a bare ticker in its own market (`CBA`, `AAPL`), and that name is
- * what the terminal uses everywhere, so nothing here has to say which country
- * it is trading: the server resolves it, and never sends a US ticker to the ASX
- * or the other way round.
+ * A symbol is spelled canonically: bare in the deployment's own market and
+ * suffixed in the other (`AAPL`, `GDX`, `GDX.AU`), because one code can be two
+ * instruments at two prices. The server owns that spelling; the client passes it
+ * through unchanged and never decides the market for itself.
  *
  * SSE rather than a websocket: the app's build-time CSP whitelists http origins
  * in `connect-src` and drops `ws://` (`src/hyperliquid/compliance/csp.ts`), and
@@ -76,6 +78,12 @@ interface UniverseRecord {
 /** `GET /api/resolve?symbols=` — the same record for a ticker typed by hand. */
 interface ResolveResponse {
   symbols?: Record<string, UniverseRecord | null>;
+}
+
+/** `GET /api/search?q=` — every venue that prices a typed code, default first. */
+interface SearchResponse {
+  query?: string;
+  matches?: UniverseRecord[];
 }
 
 interface WireQuote {
@@ -220,12 +228,13 @@ export interface MmdsOptions {
 }
 
 /**
- * `MarketDataSource` plus the one method this deployment adds. It is not in the
- * adapter contract — a backend with a fixed instrument list has nothing to resolve
- * — so it is declared here rather than in `src/adapter/types.ts`.
+ * `MarketDataSource` plus the lookups this deployment always provides. Both are
+ * optional in the base contract — a backend with a fixed instrument list has
+ * nothing to resolve or search — and required here.
  */
 export interface MmdsMarketDataWithResolve extends MarketDataSource {
   resolveSymbol(symbol: string): Promise<Symbol | null>;
+  searchSymbols(query: string): Promise<Symbol[]>;
 }
 
 export function createMmdsMarketData(options: MmdsOptions = {}): MmdsMarketDataWithResolve {
@@ -264,6 +273,20 @@ export function createMmdsMarketData(options: MmdsOptions = {}): MmdsMarketDataW
       } catch {
         return null;
       }
+    },
+
+    /**
+     * Every venue that prices a typed code. The fan-out is the server's job: it
+     * knows which markets exist and what each one calls the instrument, and it
+     * answers a bare code with the default listing first. A transport failure is
+     * thrown, not flattened into "no such symbol" — the terminal has a different
+     * message for an outage than for a typo.
+     */
+    async searchSymbols(query: string): Promise<Symbol[]> {
+      const payload = await getJson(api, `/search?q=${encodeURIComponent(query)}`);
+      const matches = (payload as SearchResponse).matches;
+      if (!Array.isArray(matches)) throw new Error(`${api}/search returned no matches array`);
+      return matches as unknown as Symbol[];
     },
 
     async getCandles(request: CandleRequest): Promise<Candle[]> {

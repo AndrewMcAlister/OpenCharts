@@ -132,7 +132,9 @@ function GenericWatchlistPanel({
             onPress={() => void openSymbol.open(filter)}
           />
         </div>
-        {openSymbol.state.kind === "not_found" || openSymbol.state.kind === "failed" ? (
+        {openSymbol.state.kind === "not_found" ||
+        openSymbol.state.kind === "failed" ||
+        openSymbol.state.kind === "ambiguous" ? (
           <SymbolOpenStatus
             state={openSymbol.state}
             candidates={nearMatches(filter, symbols.map((s) => s.name))}
@@ -141,6 +143,7 @@ function GenericWatchlistPanel({
               if (bare) void openSymbol.open(`${bare}.${suffix}`);
             }}
             onPickCandidate={(name) => void openSymbol.open(name)}
+            onPickMatch={openSymbol.openMatch}
           />
         ) : null}
       </div>

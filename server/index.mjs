@@ -9,7 +9,7 @@ import { config } from "./config.mjs";
 import { candleCacheStats, getCandles, SUPPORTED_TIMEFRAMES } from "./candles.mjs";
 import { MmdsError, getPrices, healthz, parseVendorTime, straddle } from "./mmds.mjs";
 import { listSymbols } from "./universe.mjs";
-import { countryOf, listAll, resolve, registryStats, tickSizeOf } from "./registry.mjs";
+import { countryOf, listAll, resolve, registryStats, searchSymbols, tickSizeOf } from "./registry.mjs";
 import { addClient, noteInterest, start as startPump, streamStats } from "./stream.mjs";
 
 /**
@@ -23,6 +23,8 @@ import { addClient, noteInterest, start as startPump, streamStats } from "./stre
  * Endpoints — the shape src/adapter/types.ts asks for:
  *   GET /api/health                       service + upstream status
  *   GET /api/symbols                      instrument metadata (Symbol[])
+ *   GET /api/resolve?symbols=GDX,GDX.AU   terms for typed tickers
+ *   GET /api/search?q=gdx                 every venue that prices the code
  *   GET /api/candles?symbol&timeframe&limit&from&to
  *   GET /api/quote?symbol                 one BBO
  *   GET /api/stream?symbols=A,B           Server-Sent Events: ticks for those symbols
@@ -250,6 +252,21 @@ async function handleApi(req, res, url) {
 
   if (route === "/symbols") {
     return json(res, 200, { symbols: await listAll() });
+  }
+
+  /**
+   * Every venue that prices a typed code: `GET /api/search?q=gdx`.
+   *
+   * `/resolve` has to name a market — from a suffix or the deployment default — and
+   * that is fine for a chart request. It is not fine for a person typing a bare code,
+   * because `GDX` is a US ETF and an ASX one at a different price. This answers all
+   * of them, default market first, so the terminal can show the choice instead of
+   * silently charting whichever one the default happened to select. An empty list
+   * means no market prices it.
+   */
+  if (route === "/search") {
+    const query = (url.searchParams.get("q") || "").trim().slice(0, 40);
+    return json(res, 200, { query, matches: query ? await searchSymbols(query) : [] });
   }
 
   /**

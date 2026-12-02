@@ -154,6 +154,13 @@ export type ClosedPosition = z.infer<typeof ClosedPositionSchema>;
 export const SymbolSchema = z.object({
   id: z.string(),
   name: z.string(),
+  /**
+   * ISO-3166 code of the market the listing trades on (`US`, `AU`). Optional because
+   * a fixed-universe adapter need not know one, but a source that can price the same
+   * code on two venues has to say which is which: `GDX` and `GDX.AU` are not the
+   * same instrument, and a search result without this cannot be labelled.
+   */
+  country: z.string().optional(),
   displayName: z.string().nullable(),
   category: z.string(),
   contractSize: z.number(),

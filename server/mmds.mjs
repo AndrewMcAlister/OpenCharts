@@ -149,11 +149,21 @@ export const healthz = () => call("/healthz", { timeoutMs: 5_000 });
  * Completed daily bars. `sessions` excludes the session still in progress.
  * The service holds ~1300 sessions for ASX listings and ~576 for some US ones,
  * so asking for 5000 is not the same as getting 5000 back.
+ *
+ * `assetClass` is what makes a non-equity reachable: `US10Y` answers under
+ * `rates` and is `unpriced` everywhere else, so a request that omits it cannot
+ * find a yield series at all. Omitted means the service's own default (shares).
  */
-export const getBars = (symbols, countryCode, sessions, allowFetch) =>
+export const getBars = (symbols, countryCode, sessions, allowFetch, assetClass) =>
   callLane("/bars", {
     method: "POST",
-    body: { symbols, country_code: countryCode, sessions, allow_fetch: allowFetch },
+    body: {
+      symbols,
+      country_code: countryCode,
+      sessions,
+      allow_fetch: allowFetch,
+      ...(assetClass ? { asset_class: assetClass } : {}),
+    },
     timeoutMs: config.candleTimeoutMs,
   });
 
@@ -170,7 +180,7 @@ export const getBars = (symbols, countryCode, sessions, allowFetch) =>
  * A cold frame that has to be pulled from the vendor takes about a minute, so
  * this uses the long budget and the caller should expect to wait once.
  */
-export const getIntraday = (symbols, countryCode, timeframe, limit, allowFetch, window) =>
+export const getIntraday = (symbols, countryCode, timeframe, limit, allowFetch, window, assetClass) =>
   callLane("/bars/intraday", {
     method: "POST",
     body: {
@@ -179,6 +189,7 @@ export const getIntraday = (symbols, countryCode, timeframe, limit, allowFetch, 
       timeframe,
       limit: Math.min(500, Math.max(1, limit)),
       allow_fetch: allowFetch,
+      ...(assetClass ? { asset_class: assetClass } : {}),
       ...(window?.from && window?.to ? { from: window.from, to: window.to } : {}),
     },
     timeoutMs: config.candleTimeoutMs,
@@ -202,6 +213,36 @@ export const getPrices = (symbols, countryCode, maxAgeSeconds) =>
     },
     timeoutMs: config.quoteTimeoutMs,
   });
+
+/**
+ * One quote, by bare or suffixed ticker. `max_age_seconds: 0` keeps it a read of
+ * what the service already holds rather than a fresh pull. Rejects with `MmdsError`
+ * status 404 and detail `unpriced` for a code the market does not list, which makes
+ * it a cheap existence test as well as a price read (see registry.mjs).
+ */
+export const getPrice = (symbol, countryCode) =>
+  call(
+    `/price/${encodeURIComponent(symbol)}?country_code=${encodeURIComponent(countryCode)}&max_age_seconds=0`,
+    { timeoutMs: config.quoteTimeoutMs },
+  );
+
+/**
+ * Raw vendor screener rows for one market — the only endpoint that describes a
+ * ticker rather than price it (name, sector, exchange). `filters` are vendor
+ * triples and the caller owns them; MMDS appends the venue triple itself.
+ *
+ * Metered, so registry.mjs batches codes into one `in` query and caches what it
+ * learns: a screener row is stamped with yesterday's date, so asking twice in a
+ * session buys nothing.
+ */
+export async function screenerRows(countryCode, filters, limit = 100) {
+  const payload = await call("/screener", {
+    method: "POST",
+    body: { country_code: countryCode, filters, limit },
+    timeoutMs: config.quoteTimeoutMs,
+  });
+  return Array.isArray(payload?.rows) ? payload.rows : [];
+}
 
 // ── Sessions ────────────────────────────────────────────────────────────────
 

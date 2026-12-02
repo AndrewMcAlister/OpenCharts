@@ -289,9 +289,18 @@ describe("candles", () => {
     expect(getIntraday).not.toHaveBeenCalled();
   });
 
-  it("rejects a symbol outside the universe and a frame it cannot serve", async () => {
-    await expect(getCandles({ symbol: "NOPES", timeframe: "1h" })).rejects.toMatchObject({ status: 404 });
+  it("refuses a frame it cannot serve, and takes any ticker the route has resolved", async () => {
+    // A symbol is no longer checked against a list here: `/api/candles` resolves it
+    // against the market-data service first, so this layer's only symbol error is one
+    // with no code left in it. An unknown code answers empty rather than 404 — the
+    // route above already said whether it exists.
+    await expect(getCandles({ symbol: ".AU", timeframe: "1h" })).rejects.toMatchObject({ status: 400 });
     await expect(getCandles({ symbol: "AAPL", timeframe: "2h" })).rejects.toMatchObject({ status: 400 });
+
+    getIntraday.mockResolvedValue(intradayPayload("NOPE", []));
+    const { candles, meta } = await getCandles({ symbol: "NOPE", timeframe: "1h" });
+    expect(candles).toEqual([]);
+    expect(meta.symbol).toBe("NOPE");
   });
 
   it("strips the market suffix the watchlist adds and keeps the bare key", async () => {

@@ -46,6 +46,13 @@ export interface MarketRegistry {
   load(): Promise<void>;
   markets(): HlMarket[];
   bySymbol(symbol: string): HlMarket | undefined;
+  /**
+   * True when the loaded list is known to be incomplete — a builder dex failed to
+   * answer, or a refresh failed and the last good list is being served. A miss means
+   * "not in what we have", not "does not exist", so anything reporting absence to a
+   * user has to ask this first.
+   */
+  isPartial(): boolean;
 }
 
 /** Minimal account snapshot, shared by trading + UI. Values in USD. */

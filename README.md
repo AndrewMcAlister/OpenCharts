@@ -819,7 +819,7 @@ the retry lane, cache TTLs, which frames may fetch) are process environment
 variables, listed in [`.env.example`](.env.example) and read by
 `server/config.mjs`. They are deliberately not `VITE_*`: none of them belong in a
 browser bundle. See [examples/mmds-adapter/README.md](examples/mmds-adapter/README.md)
-for the frames, the universe file and the cost model.
+for the frames, the instrument registry and the cost model.
 
 ## Adding instruments
 

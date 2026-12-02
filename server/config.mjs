@@ -64,8 +64,41 @@ export const config = {
    */
   fetchGapMs: num(process.env.MMDS_FETCH_GAP_MS, 1_000),
 
-  /** Universe of tradable instruments (US + AU tickers the local service knows). */
+  /**
+   * Optional starting watchlist. It is no longer the authority on what exists —
+   * registry.mjs asks the market-data service for any ticker typed — but it is
+   * still where hand-picked names, categories and tick sizes live, and its rows
+   * are the only ones that never wait on a vendor call to appear. The file may be
+   * absent or empty.
+   */
   universeFile: path.resolve(ROOT, process.env.MMDS_SYMBOLS_FILE || "server/universe.json"),
+
+  /**
+   * The market a bare ticker belongs to. MMDS requires `country_code` on every
+   * call because a ticker alone does not name an exchange — `GDX` is both a US ETF
+   * and an ASX one — so typing bare tickers needs this default, and the other
+   * market is reached by spelling it out (`GDX.AU`).
+   */
+  defaultCountry: (process.env.MMDS_DEFAULT_COUNTRY || "US").trim().toUpperCase(),
+  /**
+   * How long a ticker resolved from the service is remembered. Long on purpose:
+   * resolution is a quote read plus a metered screener row, and an instrument's
+   * name and venue do not move within a session.
+   */
+  symbolResolveTtlMs: num(process.env.MMDS_SYMBOL_TTL_MS, 6 * 60 * 60_000),
+
+  /**
+   * What else to ask a ticker is when the price endpoint refuses it. Only listed
+   * securities are priced, so a yield, an index or a commodity answers `unpriced`
+   * there while `/bars` serves it under its own `asset_class`. These are tried in
+   * order for such a code, each with `allow_fetch: false`, so guessing costs one
+   * rejected request rather than a vendor unit. Empty disables the search and leaves
+   * `/price` as the only word on what exists.
+   */
+  assetClasses: (process.env.MMDS_ASSET_CLASSES || "rates,index,commodity,crypto,fx,futures")
+    .split(",")
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean),
 
   /**
    * Vendor calls are metered. Daily history is served from the local cache by

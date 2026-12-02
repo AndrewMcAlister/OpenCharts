@@ -36,6 +36,7 @@ const registry: MarketRegistry = {
   load: async () => undefined,
   markets: () => MARKETS,
   bySymbol: (s) => MARKETS.find((m) => m.symbol === s),
+  isPartial: () => false,
 };
 
 const okOrder = (statuses: unknown[]) => ({ status: "ok", response: { type: "order", data: { statuses } } });

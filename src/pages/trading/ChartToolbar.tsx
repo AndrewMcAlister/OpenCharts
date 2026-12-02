@@ -36,7 +36,7 @@ import {
   Type,
   X,
 } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { type KeyboardEvent, useEffect, useRef, useState } from "react";
 import { INDICATOR_REGISTRY, type IndicatorType } from "../../lib/indicators.ts";
 import { cn, formatNumber } from "../../lib/utils.ts";
 import {
@@ -51,6 +51,8 @@ import { ChartTemplatesMenu } from "./ChartTemplatesMenu.tsx";
 import { isHyperliquidMode } from "../../hyperliquid/ui/mode.ts";
 import { ReplayHUD } from "./ReplayHUD.tsx";
 import { getPipDigits } from "./utils.ts";
+import { nearMatches, useSymbolOpen } from "./useSymbolOpen.ts";
+import { SymbolOpenButton, SymbolOpenStatus } from "./SymbolOpen.tsx";
 
 export interface ChartToolbarProps {
   selectedSymbol: string;
@@ -153,6 +155,40 @@ export function ChartToolbar({
     ? ((tick.ask - tick.bid) * 10 ** getPipDigits(symbolInfo, selectedSymbol)).toFixed(1)
     : "--";
 
+  // Opening a typed ticker. The filter above only ever offered clicks on rows that
+  // already matched, so a code outside the loaded list — `GDX` before it was asked of
+  // the market-data service — reached an input with no Enter handler and did nothing
+  // at all. This asks the source whether the instrument exists and shows the answer
+  // on the button, because silence is what made it look broken.
+  const openSymbol = useSymbolOpen(onSymbolChange);
+
+  const closeSearch = () => {
+    setShowSymbolSearch(false);
+    setSymbolFilter("");
+    openSymbol.clear();
+  };
+
+  /** Enter opens; Escape closes. Both were missing, which is why the box felt dead. */
+  const onSymbolKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      void openSymbol.open(symbolFilter);
+    } else if (e.key === "Escape") {
+      e.preventDefault();
+      closeSearch();
+    }
+  };
+
+  /**
+   * `GDX` and `GDX.AU` are different ETFs at different prices, and a bare code means
+   * whichever market the deployment defaults to. Offering both spells that out instead
+   * of leaving the user to guess which one an empty chart meant.
+   */
+  const pickMarket = (suffix: string) => {
+    const bare = symbolFilter.trim().toUpperCase().replace(/\.[A-Z]+$/, "");
+    if (bare) void openSymbol.open(`${bare}.${suffix}`);
+  };
+
   return (
     <div className="flex items-center gap-1 px-2 py-1 border-b border-border bg-card text-xs shrink-0 overflow-x-auto md:overflow-visible flex-nowrap md:flex-wrap no-scrollbar">
       {/* Symbol Selector — TradingView style */}
@@ -180,21 +216,41 @@ export function ChartToolbar({
                   <Search className="h-4 w-4 text-muted-foreground shrink-0" />
                   <input
                     autoFocus
-                    placeholder="Search symbols..."
+                    placeholder="Search, or type a ticker and press Enter"
                     value={symbolFilter}
-                    onChange={(e) => setSymbolFilter(e.target.value)}
+                    onChange={(e) => {
+                      setSymbolFilter(e.target.value);
+                      openSymbol.clear();
+                    }}
+                    onKeyDown={onSymbolKeyDown}
                     className="flex-1 bg-transparent text-base outline-none"
+                  />
+                  <SymbolOpenButton
+                    state={openSymbol.state}
+                    disabled={!symbolFilter.trim()}
+                    onPress={() => void openSymbol.open(symbolFilter)}
                   />
                   <button
                     onClick={() => {
                       setShowSymbolSearch(false);
                       setSymbolFilter("");
+                      openSymbol.clear();
                     }}
                     className="p-1.5 rounded-md hover:bg-secondary"
                   >
                     <X className="h-4 w-4" />
                   </button>
                 </div>
+                {openSymbol.state.kind === "not_found" || openSymbol.state.kind === "failed" ? (
+                  <div className="px-3 pb-2 text-sm">
+                    <SymbolOpenStatus
+                      state={openSymbol.state}
+                      candidates={nearMatches(symbolFilter, symbols.map((s) => s.name))}
+                      onPickMarket={pickMarket}
+                      onPickCandidate={(name) => void openSymbol.open(name)}
+                    />
+                  </div>
+                ) : null}
                 <div className="flex-1 overflow-y-auto overscroll-contain">
                   {filteredSymbols.length === 0 ? (
                     <div className="px-4 py-8 text-center text-sm text-muted-foreground">
@@ -206,8 +262,7 @@ export function ChartToolbar({
                         key={s.id || s.name}
                         onClick={() => {
                           onSymbolChange(s.name);
-                          setShowSymbolSearch(false);
-                          setSymbolFilter("");
+                          closeSearch();
                         }}
                         className={cn(
                           "w-full flex items-center justify-between px-4 py-3 text-base hover:bg-secondary border-b border-border/40 active:bg-secondary",
@@ -232,21 +287,39 @@ export function ChartToolbar({
 
             {/* Desktop: absolute dropdown */}
             <div className="hidden md:block absolute top-full left-0 z-50 mt-1 w-64 bg-card border border-border rounded-lg shadow-xl overflow-hidden">
-              <input
-                autoFocus
-                placeholder="Search symbols..."
-                value={symbolFilter}
-                onChange={(e) => setSymbolFilter(e.target.value)}
-                className="w-full px-3 py-2 text-sm border-b border-border bg-card"
-              />
+              <div className="flex items-center gap-1 pr-1.5">
+                <input
+                  autoFocus
+                  placeholder="Search, or press Enter"
+                  value={symbolFilter}
+                  onChange={(e) => {
+                    setSymbolFilter(e.target.value);
+                    openSymbol.clear();
+                  }}
+                  onKeyDown={onSymbolKeyDown}
+                  className="flex-1 min-w-0 px-3 py-2 text-sm border-b border-border bg-card"
+                />
+                <SymbolOpenButton
+                  state={openSymbol.state}
+                  disabled={!symbolFilter.trim()}
+                  onPress={() => void openSymbol.open(symbolFilter)}
+                />
+              </div>
+              {openSymbol.state.kind === "not_found" || openSymbol.state.kind === "failed" ? (
+                <SymbolOpenStatus
+                  state={openSymbol.state}
+                  candidates={nearMatches(symbolFilter, symbols.map((s) => s.name))}
+                  onPickMarket={pickMarket}
+                  onPickCandidate={(name) => void openSymbol.open(name)}
+                />
+              ) : null}
               <div className="max-h-60 overflow-y-auto">
                 {filteredSymbols.map((s) => (
                   <button
                     key={s.id || s.name}
                     onClick={() => {
                       onSymbolChange(s.name);
-                      setShowSymbolSearch(false);
-                      setSymbolFilter("");
+                      closeSearch();
                     }}
                     className={cn(
                       "w-full flex items-center justify-between px-3 py-1.5 text-sm hover:bg-secondary",

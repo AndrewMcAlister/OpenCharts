@@ -116,6 +116,7 @@ const registry = (markets: HlMarket[]): MarketRegistry => ({
   load: async () => undefined,
   markets: () => markets,
   bySymbol: (s) => markets.find((m) => m.symbol === s),
+  isPartial: () => false,
 });
 
 describe("summarizeStates / buildAccount", () => {

@@ -312,6 +312,7 @@ export function createMarketRegistry(info: InfoClient, now: () => number = Date.
     },
     markets: () => markets,
     bySymbol: (symbol) => bySymbol.get(symbol),
+    isPartial: () => partial || !settled,
   };
 }
 

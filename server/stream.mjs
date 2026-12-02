@@ -1,5 +1,5 @@
 import { config } from "./config.mjs";
-import { bareId, countryOf, isKnown, listSymbols, tickSizeOf } from "./universe.mjs";
+import { countryOf, markets, parseSymbol, tickSizeOf } from "./registry.mjs";
 import { anyMarketOpen, getPrices, parseVendorTime, straddle } from "./mmds.mjs";
 
 /**
@@ -21,7 +21,7 @@ import { anyMarketOpen, getPrices, parseVendorTime, straddle } from "./mmds.mjs"
  */
 
 const clients = new Set();
-const interest = new Map(); // bare symbol -> last-touched epoch ms
+const interest = new Map(); // `CODE@COUNTRY` -> last-touched epoch ms
 let timer = null;
 let pumping = false;
 let lastError = null;
@@ -40,23 +40,30 @@ function log(...args) {
   console.log(ts, ...args);
 }
 
-/** Remember that the browser wants this symbol, for `tickInterestTtlMs`. */
+/**
+ * Remember that the browser wants this symbol, for `tickInterestTtlMs`.
+ *
+ * Keyed by ticker and market together, so GDX and GDX.AU are two entries with two
+ * prices rather than one overwriting the other. Anything with a shape is accepted:
+ * whether it can be priced is settled by the poll, not here, which is what lets a
+ * freshly typed symbol start ticking before it has ever been seen.
+ */
 export function noteInterest(symbol) {
-  const id = bareId(symbol);
-  if (!id || !isKnown(id)) return;
-  interest.set(id, Date.now());
+  const parsed = parseSymbol(symbol);
+  if (!parsed || !markets().includes(parsed.country)) return;
+  interest.set(parsed.key, Date.now());
   if (interest.size > config.tickMaxSymbols * 4) {
     const cutoff = Date.now() - config.tickInterestTtlMs;
     for (const [key, at] of interest) if (at < cutoff) interest.delete(key);
   }
 }
 
-function liveSymbols() {
+function liveKeys() {
   const cutoff = Date.now() - config.tickInterestTtlMs;
   const alive = [];
-  for (const [id, at] of interest) {
-    if (at < cutoff) interest.delete(id);
-    else if (countryOf(id)) alive.push(id);
+  for (const [key, at] of interest) {
+    if (at < cutoff) interest.delete(key);
+    else alive.push(key);
   }
   return alive.sort((a, b) => interest.get(b) - interest.get(a)).slice(0, config.tickMaxSymbols);
 }
@@ -73,18 +80,25 @@ function send(res, event) {
 export function addClient(res, symbols) {
   clients.add(res);
   for (const s of symbols) noteInterest(s);
-  log(`sse client attached (${clients.size}), polling`, liveSymbols().join(",") || "-");
-  if (symbols.length) send(res, { type: "sync", symbols: liveSymbols() });
+  const polling = liveKeys().map(displayName);
+  log(`sse client attached (${clients.size}), polling`, polling.join(",") || "-");
+  if (symbols.length) send(res, { type: "sync", symbols: polling });
   start();
   return () => {
     if (clients.delete(res)) log(`sse client detached (${clients.size} left)`);
   };
 }
 
+/** The name the terminal knows an instrument by: suffixed outside its own market. */
+function displayName(key) {
+  const [id, country] = key.split("@");
+  return country === config.defaultCountry ? id : `${id}.${country}`;
+}
+
 export function streamStats() {
   return {
     clients: clients.size,
-    polling: liveSymbols(),
+    polling: liveKeys().map(displayName),
     // Whether the interval is armed, not whether one pass happens to be in flight:
     // an operator reads this as "is the pump alive", and the re-entrancy guard is
     // almost always released by the time /api/health looks. `lastPollAt` is when it
@@ -99,50 +113,60 @@ export function streamStats() {
   };
 }
 
-function groupByCountry(symbols) {
-  const groups = new Map();
-  for (const id of symbols) {
-    const country = countryOf(id);
+function groupByCountry(keys) {
+  const groups = new Map(); // country -> [{ key, id }]
+  for (const key of keys) {
+    const [id, country] = key.split("@");
+    if (!id || !country) continue;
     if (!groups.has(country)) groups.set(country, []);
-    groups.get(country).push(id);
+    groups.get(country).push({ key, id });
   }
   return groups;
 }
 
-function tickFromQuote(id, quote) {
+function tickFromQuote(name, quote, country) {
   const price = Number(quote?.price);
   if (!Number.isFinite(price) || price <= 0) return null;
   // Same straddle as /api/quote, so the price the chart marks and the price the
   // header quotes are the same number rather than two roundings of one.
-  const { bid, ask } = straddle(price, tickSizeOf(id));
+  const { bid, ask } = straddle(price, tickSizeOf(name));
   const timestamp = parseVendorTime(quote?.as_of);
   return {
     type: "tick",
-    symbol: id,
+    symbol: name,
     bid,
     ask,
+    country,
     timestamp: Number.isFinite(timestamp) ? timestamp : Date.now(),
   };
 }
 
 async function pollOnce() {
-  const symbols = liveSymbols(); // most recently watched first
-  if (!symbols.length) return;
-  const hot = new Set(symbols.slice(0, Math.max(0, config.tickLiveSymbols)));
+  const keys = liveKeys(); // most recently watched first
+  if (!keys.length) return;
+  const hot = new Set(keys.slice(0, Math.max(0, config.tickLiveSymbols)));
   const events = [];
   const paid = [];
-  for (const [country, group] of groupByCountry(symbols)) {
+  for (const [country, group] of groupByCountry(keys)) {
+    const hotIds = new Set(group.filter((e) => hot.has(e.key)).map((e) => e.id));
     const tiers = [
-      [group.filter((id) => hot.has(id)), config.tickMaxAgeSeconds],
-      [group.filter((id) => !hot.has(id)), config.tickBackgroundMaxAgeSeconds],
+      [group.filter((e) => hotIds.has(e.id)), config.tickMaxAgeSeconds],
+      [group.filter((e) => !hotIds.has(e.id)), config.tickBackgroundMaxAgeSeconds],
     ];
     for (const [batch, maxAgeSeconds] of tiers) {
       if (!batch.length) continue;
       try {
-        const payload = await getPrices(batch.slice(0, 200), country, maxAgeSeconds);
+        const payload = await getPrices(
+          batch.map((e) => e.id).slice(0, 200),
+          country,
+          maxAgeSeconds,
+        );
         const quotes = payload?.quotes ?? {};
-        for (const id of batch) {
-          const tick = tickFromQuote(id, quotes[id]);
+        for (const { key, id } of batch) {
+          // Echo the name the caller asked for: MMDS keys by the bare ticker, so
+          // without this a GDX.AU tick would arrive labelled GDX and land on the
+          // US instrument.
+          const tick = tickFromQuote(displayName(key), quotes[id], country);
           if (tick) events.push(tick);
         }
         if (Array.isArray(payload?.fetched)) paid.push(...payload.fetched);

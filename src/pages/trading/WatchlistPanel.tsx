@@ -5,6 +5,8 @@ import { formatNumber, cn } from "../../lib/utils.ts";
 import { toast } from "../../services/toast.ts";
 import { safeStorage } from "../../lib/safe-storage.ts";
 import { isHyperliquidMode } from "../../hyperliquid/ui/mode.ts";
+import { nearMatches, useSymbolOpen } from "./useSymbolOpen.ts";
+import { SymbolOpenButton, SymbolOpenStatus } from "./SymbolOpen.tsx";
 
 // The Hyperliquid watchlist (categories, search, windowing, risk badges) is
 // loaded on demand so it never reaches the default demo bundle.
@@ -95,18 +97,52 @@ function GenericWatchlistPanel({
       });
   }, [symbols, filter, selectedCat, favorites]);
 
+  // Enter means "chart this", and now says what came of it. The list is only the
+  // starting watchlist — any ticker the market-data service prices can be opened — so
+  // a search that matches nothing here is not proof the symbol is bad. What used to
+  // happen was worse: `onSelect` then a toast claiming "Opening GDX" whether or not
+  // anything could price it, which taught the trader to distrust the message.
+  const openSymbol = useSymbolOpen(onSelect);
+
   return (
     <div className="flex flex-col h-full">
       <div className="px-3 py-2 border-b border-border bg-secondary">
         <h3 className="text-xs font-semibold uppercase tracking-wider text-muted-foreground mb-1.5">
           Watchlist
         </h3>
-        <input
-          placeholder="Search..."
-          value={filter}
-          onChange={(e) => setFilter(e.target.value)}
-          className="w-full text-xs"
-        />
+        <div className="flex items-center gap-1">
+          <input
+            placeholder="Search, or type a ticker and press Enter"
+            value={filter}
+            onChange={(e) => {
+              setFilter(e.target.value);
+              openSymbol.clear();
+            }}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") {
+                e.preventDefault();
+                void openSymbol.open(filter);
+              }
+            }}
+            className="min-w-0 flex-1 text-xs"
+          />
+          <SymbolOpenButton
+            state={openSymbol.state}
+            disabled={!filter.trim()}
+            onPress={() => void openSymbol.open(filter)}
+          />
+        </div>
+        {openSymbol.state.kind === "not_found" || openSymbol.state.kind === "failed" ? (
+          <SymbolOpenStatus
+            state={openSymbol.state}
+            candidates={nearMatches(filter, symbols.map((s) => s.name))}
+            onPickMarket={(suffix) => {
+              const bare = filter.trim().toUpperCase().replace(/\.[A-Z]+$/, "");
+              if (bare) void openSymbol.open(`${bare}.${suffix}`);
+            }}
+            onPickCandidate={(name) => void openSymbol.open(name)}
+          />
+        ) : null}
       </div>
       <div className="flex gap-1 px-2 py-1 border-b border-border overflow-x-auto text-[10px]">
         <button

@@ -1,76 +1,67 @@
 import { describe, expect, it, vi } from "vitest";
 
 /**
- * The universe is the only place this deployment says which tickers exist and
- * which market they belong to. It is read once, so its rules are load-bearing:
- * bare ids (the vendor keys its responses that way), unique across countries,
- * and terms per market rather than per symbol.
+ * The starting watchlist. This used to be the allow-list for the whole terminal —
+ * a ticker absent from it was refused before the market-data service was asked
+ * anything, which is how a real symbol could appear to do nothing. registry.mjs owns
+ * what exists now; this file's rules are only about reading a curated list: bare ids
+ * (the vendor keys its responses that way), one listing per code, and graceful
+ * absence.
  */
 vi.hoisted(() => {
   process.env.LOG = "0";
   process.env.MMDS_SYMBOLS_FILE = "server/__tests__/fixtures/universe.json";
 });
 
-const { countryOf, findSymbol, idsByCountry, isKnown, listSymbols, tickSizeOf } = await import("../universe.mjs");
+const { bareId, findSymbol, listSymbols } = await import("../universe.mjs");
 
-describe("the instrument universe", () => {
-  it("loads the symbols this deployment trades", () => {
+describe("the seed watchlist", () => {
+  it("loads the curated symbols in file order", () => {
     expect(listSymbols().map((s) => s.id)).toEqual(["AAPL", "MSFT", "CBA", "QAN"]);
     expect(findSymbol(" aapl ")).toBe(findSymbol("AAPL")); // the browser may send anything
-    expect(isKnown("nope")).toBe(false);
+    expect(findSymbol("nope")).toBeUndefined(); // and absence is now only "not listed"
   });
 
-  it("lands on one record whatever spelling the caller used", () => {
+  it("lands on one entry whatever spelling the caller used", () => {
     // The vendor takes bare or suffixed tickers but answers keyed by the bare one,
-    // and the watchlist likes to decorate: all three must be the same instrument.
+    // and the watchlist likes to decorate: all four must be the same row.
     for (const spelling of ["CBA", "cba", "CBA.AU", " CBA.AU "]) {
       expect(findSymbol(spelling)).toBe(findSymbol("CBA"));
     }
     expect(findSymbol("AAPL.US")).toBe(findSymbol("AAPL"));
-    expect(tickSizeOf("QAN.AU")).toBe(0.02);
-    expect(countryOf("msft")).toBe("US");
+    expect(bareId("gdx.au")).toBe("GDX");
   });
 
-  it("gives each market its own currency, clock and session", () => {
-    const aapl = findSymbol("AAPL");
-    const cba = findSymbol("CBA");
-
-    expect([aapl.currency, cba.currency]).toEqual(["USD", "AUD"]);
-    expect(aapl.sessionTimezone).toBe("America/New_York");
-    expect(cba.sessionTimezone).toBe("Australia/Sydney");
-    // The market-closed banner reads these off the symbol: 0 = Sunday, exchange wall clock.
-    expect(cba.tradingHours.find((h) => h.dayOfWeek === 1)).toEqual({
-      dayOfWeek: 1,
-      openTime: "10:00",
-      closeTime: "16:00",
-    });
-    expect(cba.tradingHours).toHaveLength(5); // weekdays; holidays are not modelled here
-  });
-
-  it("is a paper instrument: one share per contract, no leverage, no commission", () => {
+  it("carries the curation, and nothing invented", () => {
     const qan = findSymbol("QAN");
-    expect(qan).toMatchObject({ contractSize: 1, marginPercent: 100, maxLeverage: 1, commission: 0, isActive: true });
-    expect(qan.tickValue).toBe(qan.tickSize);
+    expect(qan).toMatchObject({
+      id: "QAN",
+      name: "QAN",
+      displayName: "Quantium Solutions",
+      country: "AU",
+      tickSize: 0.02, // a per-symbol override the market default does not know about
+    });
+    // Terms — currency, session, contract size — are registry's business now, per
+    // market, so a seed row must not pretend to carry them.
+    expect(qan.currency).toBeUndefined();
   });
 
-  it("takes a tick size from the universe when one is listed, and the market's otherwise", () => {
-    expect(tickSizeOf("QAN")).toBe(0.02);
-    expect(tickSizeOf("AAPL")).toBe(0.01);
-    expect(tickSizeOf("UNHEARD")).toBe(0.01); // never undefined: a divide by it follows
-  });
-
-  it("groups ids by country for the batched vendor calls", () => {
-    const groups = idsByCountry();
-    expect(groups.get("US")).toEqual(["AAPL", "MSFT"]);
-    expect(groups.get("AU")).toEqual(["CBA", "QAN"]);
-  });
-
-  it("refuses to start on a universe where one ticker means two markets", async () => {
+  it("refuses a file where one ticker means two markets", async () => {
     // The file is read on first use, so the failure surfaces at the first lookup
-    // rather than at import: the process must not serve a half-loaded universe.
+    // rather than at import: the process must not serve a half-loaded list. One bare
+    // code under two countries would collide in the vendor's response keys.
     vi.resetModules();
     process.env.MMDS_SYMBOLS_FILE = "server/__tests__/fixtures/duplicate.json";
     const reloaded = await import("../universe.mjs");
     expect(() => reloaded.listSymbols()).toThrow(/duplicate id AAPL/);
+  });
+
+  it("starts empty when there is no file at all", async () => {
+    // The case that made the old behaviour a dead end: a deployment with no curated
+    // list is one where every symbol is typed, not one that charts nothing.
+    vi.resetModules();
+    process.env.MMDS_SYMBOLS_FILE = "server/__tests__/fixtures/absent.json";
+    const reloaded = await import("../universe.mjs");
+    expect(reloaded.listSymbols()).toEqual([]);
   });
 });

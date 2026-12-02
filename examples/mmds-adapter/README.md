@@ -48,7 +48,7 @@ bash and fails in PowerShell, which is the shell this deployment runs on.
 
 | Contract | How |
 | --- | --- |
-| `getSymbols()` | `GET /api/symbols` — the universe in `server/universe.json`, with paper terms per market |
+| `getSymbols()` | `GET /api/symbols` — the curated seed in `server/universe.json` plus anything resolved since, with paper terms per market |
 | `getCandles()` | `GET /api/candles`, honouring `limit`, `fromMs` and `toMs` |
 | `getQuote()` | `GET /api/quote` — MMDS has no book, so the server quotes a tick straddling the last price |
 | `subscribe()` | `GET /api/stream` — one SSE stream multiplexing every symbol the terminal is showing |
@@ -58,9 +58,10 @@ bash and fails in PowerShell, which is the shell this deployment runs on.
 pieces of glue, both because equities are not what the demo was built for:
 
 - The engine resolves instruments through `DEMO_SYMBOLS` and refuses an order for
-  anything it has never heard of, so the universe from `/api/symbols` is pushed
-  into it. Terms come from the server, which means they are tuned per market in
-  `server/universe.json` and not in a browser bundle.
+  anything it has never heard of, so symbols are pushed into it as they arrive —
+  from `/api/symbols`, and from the typed ticker when a chart opens one that was not
+  listed. Terms come from the server, which means they are tuned per market in
+  `server/registry.mjs` and not in a browser bundle.
 - The engine has to be told the price to mark positions and fire resting orders,
   so every tick is forwarded to `engine.mark()`. The demo feed that would normally
   do that only knows its own synthetic crypto symbols.
@@ -78,7 +79,7 @@ inclusive upper edge hands the same bar back forever. See
 `src/adapter/conformance.ts`, which asserts exactly this.
 
 **Exchange-local dates.** `AAPL` bars are New York time, `CBA` bars are Sydney
-time, and the vendor says neither. `server/universe.json` gives each market a
+time, and the vendor says neither. `server/registry.mjs` gives each market a
 `sessionTimezone`, and `wallToUtc` turns the naive stamp into the right instant
 across DST. Get this wrong and the ASX chart is twelve hours off, with prices that
 look perfectly plausible. A quote's `as_of` is the opposite convention — naive
@@ -107,22 +108,49 @@ that spins.
 
 ## Instruments
 
-`server/universe.json` is the whole list — 41 US and 24 Australian tickers as of
-writing, each `{ id, country, name?, category?, tickSize? }`. Currency, tick,
-session and trading hours come from the per-market `TERMS` map in
-`server/universe.mjs`: one share per contract, no leverage, no commission, because
-this is a paper terminal. Add a market by adding a `TERMS` entry; add a symbol by
-adding a line. The file is read once at start, so restart after editing:
+Any ticker the market-data service prices can be charted, listed or not. That is
+`server/registry.mjs`: it resolves a typed symbol with one cached quote read in the
+market its suffix names, and adds the result to what `/api/symbols` serves. Before
+this, `server/universe.json` was an allow-list, and a real ticker missing from it
+did nothing at all when you pressed Enter — no error, because nothing had been
+asked.
+
+The file is now only curation: 41 US and 24 Australian tickers as of writing, each
+`{ id, country, name?, category?, tickSize? }`, deciding what the watchlist shows
+before the service has been reached once, plus the names and tick sizes chosen by
+hand. It may be absent or empty; an empty watchlist is a terminal where every symbol
+is typed, not a broken one. Currency, tick, session and trading hours come from the
+per-market `TERMS` map in `server/registry.mjs`: one share per contract, no leverage,
+no commission, because this is a paper terminal. Add a market by adding a `TERMS`
+entry.
+
+**The market comes from the spelling.** A bare ticker means `MMDS_DEFAULT_COUNTRY`
+(`US` unless configured); `.AU` / `.US` overrides it. So `GDX` and `GDX.AU` are two
+instruments — an ETF in New York and a different one in Sydney, at different prices —
+and the record's `name` carries the suffix outside its own market so no map above can
+collapse them. A suffix that is not a listed market stays part of the code: `BRK.B`
+is one ticker, not BRK in country B.
+
+Two rules remain from the file's old authority:
+
+- An id that appears twice — even in two different markets — refuses to load, because
+  the vendor keys its batch responses by the bare code. Resolved symbols are keyed
+  `CODE@COUNTRY` and have no such problem.
+- The seed is read once at start, so restart after editing it. Resolution itself is
+  live, with a TTL (`MMDS_SYMBOL_TTL_MS`, six hours by default):
 
 ```bash
 nssm restart OpenCharts    # or: npm run service:restart
 ```
 
-(A foreground `npm run service` is Ctrl-C and start again — the universe is not
+(A foreground `npm run service` is Ctrl-C and start again — the seed file is not
 re-read while it runs.)
 
-An id that appears twice — even in two different markets — refuses to load, because
-the vendor's response keys would collide.
+Names and venues come from `/screener`, which the vendor bills, so it is asked once
+per market for the whole seed (`code in [...]` — an array, not a joined string, which
+the service rejects) and cached permanently: rows are stamped with yesterday's date,
+so there is nothing to refresh within a session. A description that fails never costs
+the chart; the ticker just keeps its bare name.
 
 ## As a Windows service
 

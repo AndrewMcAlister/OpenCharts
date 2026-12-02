@@ -1,6 +1,6 @@
 import { render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { __clearAdapter, setAdapter } from "../../adapter/registry.ts";
 import type { OpenChartsAdapter } from "../../adapter/types.ts";
 import { HlWatchlist } from "../ui/HlWatchlist.tsx";
@@ -169,5 +169,148 @@ describe("HlWatchlist", () => {
     renderList();
     await userEvent.click(screen.getByRole("tab", { name: /^Favorites/ }));
     expect(screen.getAllByRole("listitem")).toHaveLength(1);
+  });
+});
+
+/**
+ * Typing a ticker that is not one of Hyperliquid's markets.
+ *
+ * The universe here is `xyz:TSLA` and nothing else, which is enough to be the real
+ * shape of the bug: `GDX` matches no row, Enter reached an input with no handler, and
+ * the app said nothing at all. What these assert is which of three answers the panel
+ * gives — a perp it has, something the market-data service prices instead, or nothing —
+ * and that "I could not ask" never arrives dressed up as "does not exist".
+ */
+describe("HlWatchlist opening a typed ticker", () => {
+  /** Records what the panel asked the bridge, and answers with `bridgeAnswer`. */
+  let resolveCalls: string[];
+  let bridgeAnswer: unknown;
+  let bridgeFails: boolean;
+
+  /** A registry over `markets`, optionally incomplete the way a failed dex load is. */
+  function useRegistry(markets: HlMarket[], partial = false) {
+    setAdapter({
+      name: "hyperliquid",
+      marketData: {
+        registry: {
+          load: () => Promise.resolve(),
+          markets: () => markets,
+          bySymbol: (s: string) => markets.find((m) => m.symbol === s),
+          // Absent here means `isPartial()` throws inside the panel, which is caught
+          // and reported as "no answer" — so a fake that omitted it would report every
+          // miss as unproven and never let the absence case be tested at all.
+          isPartial: () => partial,
+        },
+      },
+    } as unknown as OpenChartsAdapter);
+  }
+
+  beforeEach(() => {
+    resolveCalls = [];
+    bridgeAnswer = null;
+    bridgeFails = false;
+    // The default registry for this file: the perp list with every market present and
+    // complete, which is what a healthy load looks like.
+    useRegistry([tsla]);
+    vi.stubGlobal("fetch", async (input: string | URL) => {
+      const url = String(input);
+      // The code the app actually asked for, decoded: this is what the assertions read
+      // back, so keep it as one definite value rather than an index that may be absent.
+      const asked = decodeURIComponent(url.split("symbols=")[1] ?? "");
+      resolveCalls.push(asked);
+      if (bridgeFails) return { ok: false, status: 503, json: async () => ({}) } as unknown as Response;
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ symbols: { [asked]: bridgeAnswer } }),
+      } as unknown as Response;
+    });
+  });
+
+  afterEach(() => vi.unstubAllGlobals());
+
+  it("opens a perp it already has without asking anywhere else", async () => {
+    // This suite's registry knows one market, which is enough to be the real shape of
+    // the case: the answer is in memory and nothing should be spent asking for it.
+    useRegistry([tsla]);
+    const picked: string[] = [];
+    renderList((s) => void picked.push(s));
+    await userEvent.type(screen.getByRole("searchbox", { name: /search markets/i }), "xyz:tsla");
+    await userEvent.keyboard("{Enter}");
+    // The record is awaited before selecting, so the answer has to be flushed.
+    expect(await screen.findByTestId("symbol-open")).toHaveAttribute("data-state", "resolved");
+    expect(picked).toEqual(["xyz:TSLA"]);
+    // A hit in the universe must not spend a request, or every keystroke-Enter on a
+    // known coin would query the bridge for something already in memory.
+    expect(resolveCalls).toEqual([]);
+  });
+
+  it("asks the market-data service about a code that is not a perp", async () => {
+    const picked: string[] = [];
+    bridgeAnswer = { name: "GDX", displayName: "VanEck Gold Miners ETF", category: "US ETFs" };
+    renderList((s) => void picked.push(s));
+    await userEvent.type(screen.getByRole("searchbox", { name: /search markets/i }), "gdx");
+    await userEvent.keyboard("{Enter}");
+    expect(resolveCalls).toEqual(["GDX"]);
+    // Opened, and labelled for what it is: a chart that quietly switched feeds without
+    // saying so would leave a trader sizing a perp position against an ETF's price.
+    expect(picked).toEqual(["GDX"]);
+    expect(screen.getByTestId("symbol-open")).toHaveAttribute("data-state", "resolved");
+  });
+
+  it("says no Hyperliquid market by that name, and offers what is close", async () => {
+    bridgeAnswer = null;
+    renderList();
+    await userEvent.type(screen.getByRole("searchbox", { name: /search markets/i }), "xyz:TSL");
+    await userEvent.keyboard("{Enter}");
+    const status = screen.getByTestId("hl-open-status");
+    expect(status).toHaveTextContent(/no hyperliquid market named/i);
+    // `xyz:TSLA` is one character away, which is the answer rather than a dead end.
+    expect(within(status).getByRole("button", { name: "xyz:TSLA" })).toBeInTheDocument();
+  });
+
+  it("does not claim absence while the market list is incomplete", async () => {
+    // A builder dex failed to load, so `bySymbol` cannot see its coins. Reporting
+    // "does not exist" here sends the trader away from a market that does exist.
+    useRegistry([tsla], true);
+    bridgeAnswer = null;
+    renderList();
+    await userEvent.type(screen.getByRole("searchbox", { name: /search markets/i }), "xyz:EUR");
+    await userEvent.keyboard("{Enter}");
+    const status = screen.getByTestId("hl-open-status");
+    expect(status).toHaveTextContent(/incomplete/i);
+    expect(status.textContent).not.toMatch(/does not exist/);
+  });
+
+  it("reports a bridge that refused as no answer, not a bad ticker", async () => {
+    bridgeFails = true;
+    renderList();
+    await userEvent.type(screen.getByRole("searchbox", { name: /search markets/i }), "GDX");
+    await userEvent.keyboard("{Enter}");
+    expect(screen.getByTestId("hl-open-status")).toHaveTextContent(/503/);
+  });
+
+  it("opens nothing when Enter is pressed on an empty box", async () => {
+    const picked: string[] = [];
+    renderList((s) => void picked.push(s));
+    await userEvent.keyboard("{Enter}");
+    expect(picked).toEqual([]);
+    expect(resolveCalls).toEqual([]);
+  });
+
+  it("the Open button asks the same question as Enter", async () => {
+    const picked: string[] = [];
+    bridgeAnswer = { name: "US10Y", displayName: "US 10Y Yield", category: "US Rates" };
+    renderList((s) => void picked.push(s));
+    const box = screen.getByRole("searchbox", { name: /search markets/i });
+    await userEvent.type(box, "us10y");
+    await userEvent.click(screen.getByTestId("symbol-open"));
+    expect(resolveCalls).toEqual(["US10Y"]);
+    expect(picked).toEqual(["US10Y"]);
+  });
+
+  it("disables the button until something is typed", () => {
+    renderList();
+    expect(screen.getByTestId("symbol-open")).toBeDisabled();
   });
 });

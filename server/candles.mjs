@@ -8,7 +8,7 @@ import {
   zoneOf,
   zoneOffsetMs,
 } from "./mmds.mjs";
-import { bareId, countryOf, findSymbol } from "./universe.mjs";
+import { assetClassOf, countryOf, idOf, parseSymbol } from "./registry.mjs";
 
 /**
  * History for the terminal: adapter candle requests in, MMDS bars out.
@@ -210,7 +210,7 @@ function intradayWindow(fromMs, toMs, zone, frame, limit) {
   return oldest <= newest ? { from: oldest, to: newest } : { from: newest, to: newest };
 }
 
-async function loadIntraday(id, country, frame, window) {
+async function loadIntraday(id, country, frame, window, assetClass) {
   const payload = await getIntraday(
     [id],
     country,
@@ -218,6 +218,7 @@ async function loadIntraday(id, country, frame, window) {
     INTRADAY_WINDOW,
     config.intradayAllowFetch,
     window,
+    assetClass,
   );
   const bars = sortRows(
     (payload?.bars?.[id]?.rows ?? []).map((row) => candleFromRow(row, { zone: zoneOf(country), ms: frame.ms })),
@@ -237,8 +238,8 @@ async function loadIntraday(id, country, frame, window) {
   };
 }
 
-async function loadDaily(id, country, sessions) {
-  const payload = await getBars([id], country, sessions, config.historyAllowFetch);
+async function loadDaily(id, country, sessions, assetClass) {
+  const payload = await getBars([id], country, sessions, config.historyAllowFetch, assetClass);
   const rows = payload?.bars?.[id]?.rows ?? [];
   return {
     rows: sortRows(rows.map((row) => candleFromRow(row, { zone: zoneOf(country), ms: FRAMES["1d"].ms }))),
@@ -297,13 +298,19 @@ function aggregateWeeks(dailyRows, zone) {
  * @returns {Promise<{candles: object[], meta: object}>} oldest-first candles
  */
 export async function getCandles(request) {
-  const symbol = bareId(request.symbol);
-  const record = findSymbol(symbol);
-  if (!record) {
-    const error = new Error(`unknown symbol: ${request.symbol}`);
-    error.status = 404;
+  // The route has already resolved the ticker, so this only needs the bare code
+  // MMDS keys by and the market its suffix names. Nothing here consults a list of
+  // permitted symbols: an instrument the service prices is one this bridge serves.
+  const symbol = idOf(request.symbol);
+  if (!symbol) {
+    const error = new Error(`invalid symbol: ${request.symbol}`);
+    error.status = 400;
     throw error;
   }
+  // What the resolver learned this code is. A rate or an index only answers bar
+  // requests that name its class, so a request that omits it gets nothing back even
+  // though the series exists — `US10Y` is exactly that case. Undefined for shares.
+  const assetClass = assetClassOf(request.symbol);
   const frame = resolveFrame(request.timeframe);
   if (!frame) {
     const error = new Error(
@@ -321,7 +328,7 @@ export async function getCandles(request) {
   const explicitWindow = Number(request.fromMs) > 0;
   const fromMs = explicitWindow ? Number(request.fromMs) : 0;
   const paged = explicitWindow || Number(request.toMs) > 0;
-  const country = countryOf(symbol);
+  const country = countryOf(request.symbol);
 
   if (frame.empty) {
     return {
@@ -349,7 +356,7 @@ export async function getCandles(request) {
     const needed = (frame.weekly ? limit * 5 : limit) + 10;
     const sessions = sessionStep(Math.max(backFromNow + 5, needed));
     const entry = await getOrLoad(`d:${country}:${symbol}:${sessions}`, config.candleTtlMs, () =>
-      loadDaily(symbol, country, sessions),
+      loadDaily(symbol, country, sessions, assetClass),
     );
     rows = frame.weekly ? aggregateWeeks(entry.rows, zoneOf(country)) : entry.rows;
     meta = { ...entry.meta, sessions };
@@ -363,7 +370,7 @@ export async function getCandles(request) {
       window ? `${window.from}..${window.to}` : "latest"
     }`;
     const entry = await getOrLoad(key, config.candleTtlMs, () =>
-      loadIntraday(symbol, country, frame, window),
+      loadIntraday(symbol, country, frame, window, assetClass),
     );
     rows = entry.rows;
     meta = entry.meta;

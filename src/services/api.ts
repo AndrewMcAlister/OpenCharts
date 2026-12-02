@@ -190,6 +190,19 @@ export const api = {
   // ── Market data ──
   getSymbols: async (): Promise<Symbol[]> => getAdapter().marketData.getSymbols(),
 
+  /**
+   * Terms for a typed ticker, or null when the source cannot confirm it.
+   *
+   * `false` means the adapter has no such question — a fixed universe — which is not
+   * the same as "does not exist". Callers must keep those apart: claiming absence
+   * from a backend that never checked is how a valid ticker gets refused.
+   */
+  resolveSymbol: async (symbol: string): Promise<Symbol | null | false> => {
+    const resolve = getAdapter().marketData.resolveSymbol;
+    if (!resolve) return false;
+    return resolve.call(getAdapter().marketData, symbol);
+  },
+
   getCandles: async (
     symbol: string,
     timeframe: string,

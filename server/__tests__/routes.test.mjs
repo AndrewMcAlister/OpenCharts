@@ -13,11 +13,16 @@ vi.hoisted(() => {
   process.env.LOG = "0";
   process.env.MMDS_SYMBOLS_FILE = "server/__tests__/fixtures/universe.json";
   process.env.MMDS_TIMEFRAME_FALLBACK = "";
+  // The fixture's AU names are the interesting case: bare tickers mean US, so a
+  // test that wants CBA has to spell it. Left default otherwise, resolution would
+  // look up CBA in the wrong market and the fake vendor would answer anyway.
+  process.env.MMDS_DEFAULT_COUNTRY = "US";
 });
 
 const { listen, close, makeHostGuard } = await import("../index.mjs");
 const { stop: stopPump, streamStats } = await import("../stream.mjs");
 const { config } = await import("../config.mjs");
+const { __resetRegistryForTests } = await import("../registry.mjs");
 
 const MMDS = config.mmdsBase;
 const toBrowser = globalThis.fetch; // the real fetch, for talking to the service under test
@@ -51,10 +56,106 @@ const vendorResponses = {
   "/schedule": { markets: [] },
 };
 
-async function vendor(pathname, init) {
+/** What the vendor says about a code when asked to describe it. */
+const screenerRowsByCode = {
+  GDX: { code: "GDX", name: "VanEck Gold Miners ETF", exchange: "NYSEARCA", sector: "" },
+};
+
+/**
+ * A quote payload for one ticker, standing in for a market that prices it. Note the
+ * shape: `/price/{symbol}` answers with the quote itself, while `/prices` wraps
+ * quotes in `{ quotes: {...} }`. Getting these two confused reads every symbol as
+ * unpriced, which is exactly what this fake exists to catch.
+ */
+function priceFor(symbol) {
+  return {
+    symbol,
+    price: 170,
+    as_of: "2026-11-26T06:05:00",
+    as_of_age_seconds: 9174.3,
+    age_seconds: -0.336,
+    previous_close: 169,
+    change_pct: 0.5,
+  };
+}
+
+/**
+ * The bridge asks three kinds of question upstream, and which one was asked is the
+ * interesting half of every cost assertion below: `/price/{code}` settles whether
+ * an instrument exists at all, `/prices` is the pollable batch, and `/screener`
+ * describes a code rather than price it.
+ */
+async function vendor(url, init) {
   const body = init?.body ? JSON.parse(init.body) : null;
-  vendorCalls.push({ pathname, body });
+  const { pathname, search } = new URL(String(url));
+  // The query is kept: `max_age_seconds` is what decides whether a read costs the
+  // vendor anything, so it belongs in every cost assertion.
+  vendorCalls.push({ pathname: pathname + search, body });
+  if (pathname === "/screener") {
+    // Answer only the codes this fixture knows about, so an unpriced ticker still
+    // looks unpriced rather than gaining a name from nowhere. `in` must carry an
+    // array — that is what MMDS requires, and it is asserted here rather than trusted.
+    const [field, op, value] = body?.filters?.[0] ?? [];
+    if (field !== "code" || op !== "in" || !Array.isArray(value)) {
+      return {
+        ok: false,
+        status: 400,
+        text: async () => JSON.stringify({ error: "unsupported-filter" }),
+      };
+    }
+    const wanted = value.filter(Boolean);
+    return {
+      ok: true,
+      status: 200,
+      text: async () =>
+        JSON.stringify({ rows: wanted.map((code) => screenerRowsByCode[code]).filter(Boolean) }),
+    };
+  }
+  if (pathname === "/bars" || pathname === "/bars/intraday") {
+    // Answer per code and per class. A canned payload for every request would hand
+    // rows to the registry's existence probe whatever it asked, so any typo would
+    // come back as a rate. An unnamed class is the service's own default — shares —
+    // which is what every equity call sends, so those keep their fixture rows.
+    const named = body?.asset_class;
+    const wanted = (body?.symbols ?? []).filter((s) =>
+      named ? s === "US10Y" && named === "rates" : !/^NOPE/.test(s),
+    );
+    const bars = {};
+    for (const symbol of wanted) {
+      bars[symbol] = {
+        symbol,
+        rows: [{ d: "2026-12-01", o: 168, h: 170, l: 167, c: 169.5, v: 1000 }],
+      };
+    }
+    return {
+      ok: true,
+      status: 200,
+      text: async () =>
+        JSON.stringify({ bars, fetched: [], complete: true, short_history: [], requested_sessions: 1 }),
+    };
+  }
+  // `/price/{symbol}` is the existence test, so it answers per ticker rather than
+  // from one canned payload. `NOPE` stands for anything a market refuses.
+  const single = /^\/price\/(.+)$/.exec(pathname);
+  if (single) {
+    const symbol = decodeURIComponent(single[1]);
+    if (/^NOPE/.test(symbol)) {
+      return { ok: false, status: 404, text: async () => JSON.stringify({ error: "unpriced" }) };
+    }
+    return { ok: true, status: 200, text: async () => JSON.stringify(priceFor(symbol)) };
+  }
   const reply = vendorResponses[pathname];
+  if (pathname === "/prices") {
+    // Answer for whatever was asked, so a ticker the registry resolves is priced on
+    // the quote call too. `NOPE` again stands for anything no market will price.
+    const quotes = {};
+    for (const symbol of body?.symbols ?? []) if (!/^NOPE/.test(symbol)) quotes[symbol] = priceFor(symbol);
+    return {
+      ok: true,
+      status: 200,
+      text: async () => JSON.stringify({ quotes, fetched: [], missing: [] }),
+    };
+  }
   if (!reply) return { ok: false, status: 404, text: async () => JSON.stringify({ error: "no_route" }) };
   return { ok: true, status: 200, text: async () => JSON.stringify(reply) };
 }
@@ -111,7 +212,7 @@ function readFrames(path, { expectData = false } = {}) {
 
 beforeAll(async () => {
   globalThis.fetch = (url, init) =>
-    String(url).startsWith(MMDS) ? vendor(new URL(url).pathname, init) : toBrowser(url, init);
+    String(url).startsWith(MMDS) ? vendor(String(url), init) : toBrowser(url, init);
   port = await listen(0, "127.0.0.1");
 });
 
@@ -123,6 +224,9 @@ afterAll(async () => {
 
 beforeEach(() => {
   vendorCalls = [];
+  // Resolution caches what it learns for hours; without this, one test's symbol
+  // answers another's and "did it ask the vendor?" means nothing.
+  __resetRegistryForTests();
 });
 
 describe("/api/health", () => {
@@ -134,10 +238,13 @@ describe("/api/health", () => {
 
     expect(status).toBe(200);
     expect(body.ok).toBe(true);
-    expect(body.symbols).toBe(4); // the fixture universe
+    expect(body.symbols).toBe(4); // the fixture seed; anything else is resolved on demand
     expect(body.upstream).toMatchObject({ base: MMDS, ok: true, status: "ok" });
     expect(body.stream).toMatchObject({ clients: 0, running: false });
+    expect(body.registry).toMatchObject({ defaultCountry: "US" });
     expect(body.policy).toMatchObject({ historyAllowFetch: false, timeframeFallback: null });
+    // Health is free. The watchlist count comes from the seed file rather than by
+    // asking the vendor what it has, because this route is polled.
     expect(vendorCalls.map((c) => c.pathname)).toEqual(["/healthz"]);
   });
 
@@ -155,15 +262,74 @@ describe("/api/health", () => {
 });
 
 describe("/api/symbols", () => {
-  it("serves the universe with terms per market", async () => {
+  it("serves the seed watchlist with terms per market", async () => {
     const body = await (await get("/api/symbols")).json();
     const byId = Object.fromEntries(body.symbols.map((s) => [s.id, s]));
 
-    expect(Object.keys(byId)).toEqual(["AAPL", "MSFT", "CBA", "QAN"]);
+    expect(body.symbols.map((s) => s.id).sort()).toEqual(["AAPL", "CBA", "MSFT", "QAN"]);
     expect(byId.AAPL).toMatchObject({ name: "AAPL", currency: "USD", sessionTimezone: "America/New_York" });
     expect(byId.CBA).toMatchObject({ currency: "AUD", sessionTimezone: "Australia/Sydney" });
     expect(byId.QAN.tickSize).toBe(0.02); // per-symbol override wins over the market default
     expect(byId.CBA.tradingHours[0]).toMatchObject({ dayOfWeek: 1, openTime: "10:00" });
+  });
+
+  it("fills names and venues from the vendor in one batched call per market", async () => {
+    const body = await (await get("/api/symbols")).json();
+    const qan = body.symbols.find((s) => s.id === "QAN");
+
+    // Two markets in the seed file, so two screener calls — not one per symbol. A
+    // sixty-row watchlist billed sixty times would make opening the panel a spend.
+    expect(vendorCalls.filter((c) => c.pathname === "/screener").map((c) => c.body.country_code).sort()).toEqual([
+      "AU",
+      "US",
+    ]);
+    // A code the fake vendor has nothing to say about keeps the name from the file:
+    // resolution adds description, it never invents one.
+    expect(qan.displayName).toBe("Quantium Solutions");
+  });
+});
+
+describe("/api/resolve", () => {
+  const resolve = async (...symbols) => {
+    const res = await get(`/api/resolve?symbols=${symbols.map(encodeURIComponent).join(",")}`);
+    return { status: res.status, body: await res.json() };
+  };
+
+  it("prices a ticker that is on no list, with the market its suffix names", async () => {
+    const { status, body } = await resolve("GDX.AU");
+
+    expect(status).toBe(200);
+    // The whole point: GDX was never in universe.json and used to be refused.
+    expect(body.symbols["GDX.AU"]).toMatchObject({
+      id: "GDX",
+      name: "GDX.AU",
+      country: "AU",
+      currency: "AUD",
+      displayName: "VanEck Gold Miners ETF",
+      sessionTimezone: "Australia/Sydney",
+    });
+  });
+
+  it("reads a bare ticker as the default market and suffixes it in the other", async () => {
+    const us = (await resolve("GDX")).body.symbols.GDX;
+    expect(us).toMatchObject({ name: "GDX", country: "US", currency: "USD" });
+
+    // Same code, different instrument — two rows that must never collapse into one.
+    const au = (await resolve("GDX.AU")).body.symbols["GDX.AU"];
+    expect([us.name, au.name]).toEqual(["GDX", "GDX.AU"]);
+  });
+
+  it("answers null for a code the market does not price, without failing the batch", async () => {
+    const { body } = await resolve("NOPE", "GDX");
+    expect(body.symbols.NOPE).toBeNull();
+    expect(body.symbols.GDX).toBeTruthy();
+  });
+
+  it("asks the vendor once and remembers the answer", async () => {
+    await resolve("GDX");
+    const afterFirst = vendorCalls.length;
+    await resolve("GDX");
+    expect(vendorCalls.length).toBe(afterFirst);
   });
 });
 
@@ -177,7 +343,7 @@ describe("/api/quote", () => {
     const { status, body } = await quote("CBA.AU");
 
     expect(status).toBe(200);
-    expect(body.quote).toMatchObject({ symbol: "CBA", bid: 169.99, ask: 170.01, last: 170 });
+    expect(body.quote).toMatchObject({ symbol: "CBA.AU", bid: 169.99, ask: 170.01, last: 170 });
     // One tick each way, never inside it: a half-tick price cannot be filled.
     expect(body.quote.ask - body.quote.bid).toBeCloseTo(0.02, 10);
     // A quote's stamp is UTC (unlike a bar's `d`, which is exchange-local).
@@ -186,15 +352,30 @@ describe("/api/quote", () => {
     // on this box it is negative: clock skew, not a freshly printed tick.
     expect(body.quote.ageSeconds).toBeCloseTo(9174.3, 1);
     expect(body.quote.fetchedAgeSeconds).toBeCloseTo(-0.336, 3);
-    expect(vendorCalls).toEqual([{ pathname: "/prices", body: { symbols: ["CBA"], country_code: "AU" } }]);
+    // The name the terminal trades by is suffixed outside the instrument's own
+    // market; the vendor only ever takes the bare code, and only in the market the
+    // suffix named. Existence is settled by one cached read, then one description.
+    expect(vendorCalls).toEqual([
+      { pathname: "/price/CBA?country_code=AU&max_age_seconds=0", body: null },
+      { pathname: "/screener", body: { country_code: "AU", filters: [["code", "in", ["CBA"]]], limit: 2 } },
+      { pathname: "/prices", body: { symbols: ["CBA"], country_code: "AU" } },
+    ]);
   });
 
-  it("refuses a symbol outside the universe without asking the vendor for it", async () => {
-    const { status, body } = await quote("NOPE");
+  it("charts a ticker on no list, and says which market it tried when one will not price", async () => {
+    // The bug this whole change exists for: GDX is priced by the service but absent
+    // from the seed file, and used to be refused before anything was asked.
+    const ok = await quote("GDX");
+    expect(ok.status).toBe(200);
+    expect(ok.body.quote).toMatchObject({ symbol: "GDX", last: 170 });
 
-    expect(status).toBe(404);
-    expect(body.error).toBe("unknown_symbol");
-    expect(vendorCalls).toEqual([]); // an unknown ticker is a typo, not a metered call
+    // A typo still costs one cached read and is answered with the market it tried,
+    // so the terminal can suggest spelling the other one out.
+    const bad = await quote("NOPE");
+    expect(bad.status).toBe(404);
+    expect(bad.body.error).toBe("unknown_symbol");
+    expect(bad.body.detail).toContain("US");
+    expect(bad.body.hint).toContain("GDX.AU");
   });
 
   it("wants a symbol", async () => {
@@ -209,7 +390,7 @@ describe("/api/candles", () => {
   };
 
   it("answers in seconds and says how far back the frame really goes", async () => {
-    const { status, body } = await candles("symbol=CBA&timeframe=1d&limit=1");
+    const { status, body } = await candles("symbol=CBA.AU&timeframe=1d&limit=1");
 
     expect(status).toBe(200);
     expect(body.candles).toHaveLength(1);
@@ -221,23 +402,32 @@ describe("/api/candles", () => {
   });
 
   it("names the frames it supports when asked for one it does not have", async () => {
-    const { status, body } = await candles("symbol=CBA&timeframe=2m");
+    const { status, body } = await candles("symbol=CBA.AU&timeframe=2m");
     expect(status).toBe(400);
     expect(body.error).toBe("bad_request");
     expect(body.detail).toContain("1h");
   });
 
   it("says there is no 1-minute source rather than inventing one", async () => {
-    const { status, body } = await candles("symbol=CBA&timeframe=1m");
+    const { status, body } = await candles("symbol=CBA.AU&timeframe=1m");
     expect(status).toBe(200); // empty is a valid answer; 500 would look like an outage
     expect(body.candles).toEqual([]);
     expect(body.meta.reason).toBe("no_source");
-    expect(vendorCalls).toEqual([]);
+    // Nothing metered: the frame is refused before any bar call, and resolution costs
+    // only cached reads.
+    expect(vendorCalls.map((c) => c.pathname)).toEqual([
+      "/price/CBA?country_code=AU&max_age_seconds=0",
+      "/screener",
+    ]);
   });
 
-  it("rejects an unknown symbol and a malformed window", async () => {
-    expect((await candles("symbol=NOPE&timeframe=1d")).status).toBe(404);
-    expect((await candles("symbol=CBA&timeframe=1d&from=yesterday")).status).toBe(400);
+  it("refuses a code no market prices, and a malformed window", async () => {
+    // Not "not in the universe": the answer now comes from the service, so the
+    // message names the market it tried rather than a file the user cannot see.
+    const { status, body } = await candles("symbol=NOPE&timeframe=1d");
+    expect(status).toBe(404);
+    expect(body.error).toBe("unknown_symbol");
+    expect((await candles("symbol=CBA.AU&timeframe=1d&from=yesterday")).status).toBe(400);
   });
 
   it("registers interest, so a chart that is open is a chart worth quoting", async () => {
@@ -255,19 +445,29 @@ describe("/api/stream", () => {
       .split("\n\n")
       .find((chunk) => chunk.startsWith("data:"))
       .slice("data: ".length);
-    // The one point of the sync frame: the suffixed spelling the browser used has
-    // become the bare id the pump polls, so the watchlist and the feed agree.
+    // The one point of the sync frame: the instrument is echoed back under the name
+    // the terminal trades it by — suffixed outside its own market — so a tick for
+    // CBA.AU can never land on the US row of the same code.
     expect(JSON.parse(frame)).toMatchObject({ type: "sync" });
     const polling = JSON.parse(frame).symbols;
-    expect(polling).toContain("CBA");
+    expect(polling).toContain("CBA.AU");
     expect(polling).not.toContain("NOPE");
-    expect(polling).not.toContain("CBA.AU");
   });
 
-  it("ignores symbols that are not in the universe", async () => {
+  it("does not poll a code the market will not price", async () => {
     const text = await readFrames("/api/stream?symbols=NOPE");
     expect(text).toContain("retry:"); // the connection is fine
     expect(streamStats().polling).not.toContain("NOPE"); // and it costs nothing to poll
+  });
+
+  it("keeps one bare code as two instruments when both markets are watched", async () => {
+    await readFrames("/api/stream?symbols=GDX,GDX.AU");
+    const polling = streamStats().polling;
+
+    // The pair that started all this: GDX is a US ETF and an ASX one, at different
+    // prices. Collapsing them would quote Sydney money on the New York chart.
+    expect(polling).toContain("GDX");
+    expect(polling).toContain("GDX.AU");
   });
 });
 

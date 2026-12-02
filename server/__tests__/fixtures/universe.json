@@ -1,4 +1,12 @@
 {
+  "$comment": [
+    "A starting watchlist, not a permission list: any ticker the market-data",
+    "service prices can be charted, whether or not it appears here (registry.mjs).",
+    "These rows only decide what is listed before anything is asked, and the names,",
+    "categories and tick sizes chosen by hand.",
+    "QAN is deliberately a code this deployment's fake vendor will not price: it is",
+    "the row that proves a listed instrument with no quote still renders."
+  ],
   "symbols": [
     { "id": "AAPL", "country": "US", "name": "Apple Inc." },
     { "id": "MSFT", "country": "US", "name": "Microsoft Corp." },

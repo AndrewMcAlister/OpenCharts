@@ -73,6 +73,11 @@ interface UniverseRecord {
   tradingHours: SessionHours[];
 }
 
+/** `GET /api/resolve?symbols=` — the same record for a ticker typed by hand. */
+interface ResolveResponse {
+  symbols?: Record<string, UniverseRecord | null>;
+}
+
 interface WireQuote {
   symbol: string;
   bid: number | null;
@@ -86,8 +91,34 @@ const MAX_STREAM_SYMBOLS = 12;
 
 async function getJson(api: string, path: string, signal?: AbortSignal): Promise<Record<string, unknown>> {
   const res = await fetch(`${api}${path}`, { signal });
-  if (!res.ok) throw new Error(`${api}${path.split("?")[0]} -> HTTP ${res.status}`);
+  if (!res.ok) throw new Error(describeFailure(api, path, res.status, await readBody(res)));
   return (await res.json()) as Record<string, unknown>;
+}
+
+/** Bodies are consumed once, so the error text is built from what was already read. */
+async function readBody(res: Response): Promise<unknown> {
+  try {
+    return await res.json();
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * A bridge error as a sentence for the trader, not just a status code.
+ *
+ * The bridge answers an unpriceable ticker with `error: "unknown_symbol"` and a
+ * `detail` naming the market it tried — the one thing worth knowing when a symbol
+ * typed from memory shows nothing, because `GDX` and `GDX.AU` are different
+ * instruments. The status line is kept after it for anyone reading a console.
+ */
+export function describeFailure(api: string, path: string, status: number, body: unknown): string {
+  const route = path.split("?")[0];
+  const detail = (body ?? {}) as { error?: unknown; detail?: unknown; hint?: unknown };
+  const reason = typeof detail.detail === "string" ? detail.detail : null;
+  const code = typeof detail.error === "string" ? detail.error : null;
+  if (reason) return `${reason}${code && code !== "bad_request" ? ` (${code})` : ""} — ${api}`;
+  return `${api}${route} -> HTTP ${status}`;
 }
 
 // ── Shared tick stream ──────────────────────────────────────────────────────
@@ -188,7 +219,16 @@ export interface MmdsOptions {
   apiBase?: string;
 }
 
-export function createMmdsMarketData(options: MmdsOptions = {}): MarketDataSource {
+/**
+ * `MarketDataSource` plus the one method this deployment adds. It is not in the
+ * adapter contract — a backend with a fixed instrument list has nothing to resolve
+ * — so it is declared here rather than in `src/adapter/types.ts`.
+ */
+export interface MmdsMarketDataWithResolve extends MarketDataSource {
+  resolveSymbol(symbol: string): Promise<Symbol | null>;
+}
+
+export function createMmdsMarketData(options: MmdsOptions = {}): MmdsMarketDataWithResolve {
   const api = resolveApi(options.apiBase);
   const bridge = new TickBridge(api);
   let symbols: Symbol[] | null = null;
@@ -209,6 +249,21 @@ export function createMmdsMarketData(options: MmdsOptions = {}): MarketDataSourc
           });
       }
       return loading;
+    },
+
+    /**
+     * Terms for a ticker typed rather than picked. The bridge asks the market-data
+     * service, so this works for any instrument it prices, and answers null when it
+     * does not exist in that market.
+     */
+    async resolveSymbol(symbol: string): Promise<Symbol | null> {
+      try {
+        const payload = await getJson(api, `/resolve?symbols=${encodeURIComponent(symbol)}`);
+        const record = (payload as ResolveResponse).symbols?.[symbol];
+        return (record as unknown as Symbol) ?? null;
+      } catch {
+        return null;
+      }
     },
 
     async getCandles(request: CandleRequest): Promise<Candle[]> {
@@ -256,17 +311,21 @@ export function createMmdsMarketData(options: MmdsOptions = {}): MarketDataSourc
  * Live MMDS prices with the bundled paper-trading engine behind them.
  *
  * The engine resolves instruments through `DEMO_SYMBOLS`, an exported mutable
- * array, and rejects an order for anything it does not know. These are US and
- * Australian equities, which it has never heard of, so the universe from
- * `/api/symbols` is registered into it: the terms — currency, tick, one share
- * per contract — come from the server, so they are tuned per market in
- * `server/universe.json` rather than here. Adding to that array is additive: the
- * demo's own instruments stay put, and the demo feed is not started in this
- * composition, so nothing here is replayed synthetically.
+ * array, and rejects an order for anything it has never heard of — so every
+ * symbol this terminal trades has to be registered there first, terms included.
+ * Adding is additive: the demo's own synthetic instruments stay put, and its feed
+ * is not started in this composition, so nothing here is replayed.
  *
- * The engine also has to be told the price, to mark positions and trigger
- * resting orders, so each incoming tick is forwarded to it — the demo feed that
- * would normally do that only knows its own synthetic symbols.
+ * Two doors feed that registration, because symbols now arrive two ways. The
+ * watchlist comes from `/api/symbols` in one go; a ticker typed by hand has no
+ * row there, so it is resolved through `/api/resolve` the moment it is selected or
+ * ticked. Terms — currency, tick, one share per contract — come from the server in
+ * both cases, never guessed here: an ASX line priced in dollars is the kind of
+ * wrong that looks like a working terminal.
+ *
+ * The engine also has to be told the price, to mark positions and trigger resting
+ * orders, so each incoming tick is forwarded to it — the demo feed that would
+ * normally do that only knows its own synthetic symbols.
  */
 export async function createMmdsPaperAdapter(options: MmdsOptions = {}): Promise<OpenChartsAdapter> {
   const [{ createDemoAdapter }, engine] = await Promise.all([
@@ -276,26 +335,39 @@ export async function createMmdsPaperAdapter(options: MmdsOptions = {}): Promise
 
   const marketData = createMmdsMarketData(options);
   const paper = createDemoAdapter();
+  const resolveSymbol = marketData.resolveSymbol;
 
   const registered = new Set<string>();
+  const register = (list: Symbol[]) => {
+    for (const symbol of list) {
+      if (!symbol?.name || registered.has(symbol.name)) continue;
+      registered.add(symbol.name);
+      DEMO_SYMBOLS.push(symbol);
+    }
+  };
+
   const registerUniverse = () => {
-    void marketData
-      .getSymbols()
-      .then((list) => {
-        for (const symbol of list) {
-          if (registered.has(symbol.name)) continue;
-          registered.add(symbol.name);
-          DEMO_SYMBOLS.push(symbol);
-        }
-      })
-      .catch(() => {
-        // No universe yet; the next getSymbols() retries.
-      });
+    void marketData.getSymbols().then(register).catch(() => {
+      // No universe yet; the next getSymbols() retries.
+    });
   };
   registerUniverse();
 
+  /** A symbol the terminal has taken an interest in: make it tradable if new. */
+  const ensureRegistered = (name: string) => {
+    if (!name || registered.has(name)) return;
+    void resolveSymbol?.(name)
+      .then((record) => {
+        if (record) register([record]);
+      })
+      .catch(() => {
+        // Unresolved now; the next tick or selection asks again.
+      });
+  };
+
   marketData.subscribe((event) => {
     if (event.type !== "tick") return;
+    ensureRegistered(event.symbol);
     engine.mark(event.symbol, (event.bid + event.ask) / 2);
   });
 
@@ -306,6 +378,14 @@ export async function createMmdsPaperAdapter(options: MmdsOptions = {}): Promise
       getSymbols: () => {
         registerUniverse();
         return marketData.getSymbols();
+      },
+      getCandles: (request) => {
+        ensureRegistered(request.symbol);
+        return marketData.getCandles(request);
+      },
+      getQuote: (symbol) => {
+        ensureRegistered(symbol);
+        return marketData.getQuote!(symbol);
       },
     },
     trading: paper.trading,

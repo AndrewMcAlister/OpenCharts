@@ -8,7 +8,8 @@ import { fileURLToPath } from "node:url";
 import { config } from "./config.mjs";
 import { candleCacheStats, getCandles, SUPPORTED_TIMEFRAMES } from "./candles.mjs";
 import { MmdsError, getPrices, healthz, parseVendorTime, straddle } from "./mmds.mjs";
-import { bareId, findSymbol, isKnown, listSymbols } from "./universe.mjs";
+import { listSymbols } from "./universe.mjs";
+import { countryOf, listAll, resolve, registryStats, tickSizeOf } from "./registry.mjs";
 import { addClient, noteInterest, start as startPump, streamStats } from "./stream.mjs";
 
 /**
@@ -163,10 +164,13 @@ const quotes = new Map(); // symbol -> { expires, quote }
  * One quote, from the vendor's single price: see `straddle` in mmds.mjs for what
  * the bid and the ask mean here, and why they are not a real book.
  */
-async function fetchQuote(symbol) {
-  const record = findSymbol(symbol);
+async function fetchQuote(input) {
+  // Resolve first: this is what lets a ticker outside the seed file be quoted at
+  // all. `record.name` is the suffixed form in a non-default market, so GDX and
+  // GDX.AU stay two instruments through every layer above.
+  const record = await resolve(input);
   if (!record) return null;
-  const hit = quotes.get(record.id);
+  const hit = quotes.get(record.name);
   if (hit && hit.expires > Date.now()) return hit.quote;
   const payload = await getPrices([record.id], record.country);
   const raw = payload?.quotes?.[record.id];
@@ -196,7 +200,7 @@ async function fetchQuote(symbol) {
       ? Math.max(0, fetchAge)
       : null;
   const quote = {
-    symbol: record.id,
+    symbol: record.name,
     bid,
     ask,
     timestamp: Number.isFinite(asOf) ? asOf : Date.now(),
@@ -209,7 +213,7 @@ async function fetchQuote(symbol) {
     fetchedAgeSeconds: Number.isFinite(fetchAge) ? fetchAge : null,
     vendorAsOf: raw?.as_of ?? null,
   };
-  quotes.set(record.id, { expires: Date.now() + config.quoteTtlMs, quote });
+  quotes.set(record.name, { expires: Date.now() + config.quoteTtlMs, quote });
   return quote;
 }
 
@@ -234,7 +238,9 @@ async function handleApi(req, res, url) {
       upstream: { base: config.mmdsBase, ...upstream },
       stream: streamStats(),
       cache: candleCacheStats(),
+      registry: registryStats(),
       policy: {
+        defaultCountry: config.defaultCountry,
         historyAllowFetch: config.historyAllowFetch,
         intradayAllowFetch: config.intradayAllowFetch,
         timeframeFallback: config.timeframeFallback || null,
@@ -243,15 +249,52 @@ async function handleApi(req, res, url) {
   }
 
   if (route === "/symbols") {
-    return json(res, 200, { symbols: listSymbols() });
+    return json(res, 200, { symbols: await listAll() });
   }
+
+  /**
+   * Look typed tickers up by name: `GET /api/resolve?symbols=GDX,GDX.AU,NOPE`.
+   *
+   * The terminal needs an instrument's terms — currency and tick size mostly —
+   * before it can render a price for a symbol that is not on the watchlist yet,
+   * and it must not guess them: quoting an ASX line in dollars is exactly the kind
+   * of quiet wrong this bridge exists to prevent. Answers `null` per symbol rather
+   * than 404ing the batch, because one misspelled code should not hide the two
+   * that resolved.
+   */
+  if (route === "/resolve") {
+    const requested = (url.searchParams.get("symbols") || "")
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .slice(0, 50);
+    const entries = await Promise.all(
+      requested.map(async (symbol) => [symbol, (await resolve(symbol)) ?? null]),
+    );
+    return json(res, 200, { symbols: Object.fromEntries(entries) });
+  }
+
+  /**
+   * A ticker the market-data service will not price. Answered before any bar or
+   * quote call is attempted, and distinct from a transport failure: this is the
+   * vendor saying the instrument does not exist in that market, so the terminal
+   * can say so instead of showing an empty chart.
+   */
+  const unknownSymbol = (symbol) => {
+    const parsedMarket = countryOf(symbol);
+    return json(res, 404, {
+      error: "unknown_symbol",
+      detail: `"${String(symbol).slice(0, 40)}" is not priced in ${parsedMarket}`,
+      hint:
+        `MMDS has no price for it in ${parsedMarket}. If it trades on the other exchange, spell that out — ` +
+        `bare tickers mean ${config.defaultCountry}, so GDX.AU and GDX are different instruments.`,
+    });
+  };
 
   if (route === "/candles") {
     const symbol = url.searchParams.get("symbol");
     if (!symbol) return json(res, 400, { error: "missing_symbol", detail: "symbol is required" });
-    if (!findSymbol(symbol)) {
-      return json(res, 404, { error: "unknown_symbol", detail: `${symbol} is not in this deployment's universe` });
-    }
+    if (!(await resolve(symbol))) return unknownSymbol(symbol);
     const from = parseTime(url.searchParams.get("from"));
     const to = parseTime(url.searchParams.get("to"));
     if (Number.isNaN(from) || Number.isNaN(to)) {
@@ -274,9 +317,7 @@ async function handleApi(req, res, url) {
   if (route === "/quote") {
     const symbol = url.searchParams.get("symbol");
     if (!symbol) return json(res, 400, { error: "missing_symbol", detail: "symbol is required" });
-    if (!isKnown(symbol)) {
-      return json(res, 404, { error: "unknown_symbol", detail: `${symbol} is not in this deployment's universe` });
-    }
+    if (!(await resolve(symbol))) return unknownSymbol(symbol);
     const quote = await fetchQuote(symbol);
     // Known, but nothing to answer with: the service has never traded it, or the
     // call failed. Distinct from the 404 above, which is a typo.
@@ -286,10 +327,15 @@ async function handleApi(req, res, url) {
   }
 
   if (route === "/stream") {
-    const symbols = (url.searchParams.get("symbols") || "")
-      .split(",")
-      .map(bareId)
-      .filter((s) => s && isKnown(s));
+    const symbols = (await Promise.all(
+      (url.searchParams.get("symbols") || "")
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean)
+        // Only symbols that resolve are polled: an unpriced code in the list would
+        // otherwise be re-checked by the pump on every pass and billed for nothing.
+        .map(async (s) => ((await resolve(s)) ? s : null)),
+    )).filter(Boolean);
     res.writeHead(200, {
       "content-type": "text/event-stream; charset=utf-8",
       "cache-control": "no-cache, no-transform",
@@ -465,7 +511,7 @@ function shutdown(signal) {
 export async function main() {
   const port = await listen();
   log(`OpenCharts on http://${config.host}:${port} (root ${config.staticDir})`);
-  log(`universe: ${listSymbols().length} symbols; market data: ${config.mmdsBase}`);
+  log(`universe: ${listSymbols().length} seeded, resolved on demand; market data: ${config.mmdsBase}`);
   startPump();
 
   process.on("SIGINT", () => shutdown("SIGINT"));

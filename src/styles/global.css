@@ -282,6 +282,30 @@
   animation: pulse-glow 2s ease-in-out infinite;
 }
 
+/* ─── Symbol open button press ───────────────────────────── */
+/*
+ * One shot, not a loop: this says "your keypress landed", and something that keeps
+ * pulsing stops meaning anything after the second time. Re-added by JS on each press
+ * (SymbolOpen.tsx) so pressing twice in a row flashes twice.
+ */
+@keyframes symbol-open-press {
+  0% {
+    background-color: var(--primary);
+    color: var(--primary-foreground);
+    box-shadow: 0 0 0 0 rgb(250 204 21 / 0.7);
+  }
+  70% {
+    box-shadow: 0 0 0 7px rgb(250 204 21 / 0);
+  }
+  100% {
+    background-color: transparent;
+    box-shadow: 0 0 0 0 rgb(250 204 21 / 0);
+  }
+}
+.symbol-open-flash {
+  animation: symbol-open-press 450ms ease-out 1;
+}
+
 /* ─── Mobile utilities ───────────────────────────────────── */
 .no-scrollbar::-webkit-scrollbar {
   display: none;

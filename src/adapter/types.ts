@@ -73,6 +73,17 @@ export interface MarketDataSource {
   /** Current top of book, used to prime a symbol before the first tick. */
   getQuote?(symbol: string): Promise<Quote | null>;
 
+  /**
+   * Terms for a ticker typed by hand rather than picked from `getSymbols`.
+   *
+   * Only backends whose instrument list is open can answer this — one with a fixed
+   * universe has nothing to look up. Absent means unverified: the caller may still
+   * select the symbol, it just cannot be told the instrument exists. Return null for
+   * a code that genuinely does not exist, and throw when the question could not be
+   * asked, because "no" and "I don't know" need different messages on screen.
+   */
+  resolveSymbol?(symbol: string): Promise<Symbol | null>;
+
   /** Live prices and bar updates. Return an unsubscribe function. */
   subscribe(handler: (event: MarketEvent) => void): Unsubscribe;
 

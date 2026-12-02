@@ -3,6 +3,9 @@ import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent }
 import { cn } from "../../lib/utils.ts";
 import { safeStorage } from "../../lib/safe-storage.ts";
 import { MarketRiskBadge } from "../compliance/index.ts";
+import { hlCandidates, lookupHlSymbol } from "../lookup.ts";
+import { api } from "../../services/api.ts";
+import { SymbolOpenButton } from "../../pages/trading/SymbolOpen.tsx";
 import { formatPrice } from "./format.ts";
 import { getHlRegistry } from "./mode.ts";
 import {
@@ -20,6 +23,22 @@ const ROW_HEIGHT = 46;
 /** Used until the real viewport is measured (and in environments with no layout). */
 const FALLBACK_VIEWPORT = 480;
 const FAVORITES_KEY = "watchlist_favorites";
+/** How long the Open button holds its press highlight. */
+const FLASH_MS = 450;
+
+/**
+ * The market-data bridge's own question, used when a ticker is not one of
+ * Hyperliquid's perps. Same-origin `/api`, which is how the service serves both the
+ * app and its API on one port; absent bridge, absent answer — this returns null
+ * rather than inventing one, and throws only when the request itself failed.
+ */
+async function bridgeResolve(symbol: string) {
+  const res = await fetch(`/api/resolve?symbols=${encodeURIComponent(symbol)}`);
+  if (!res.ok) throw new Error(`market data service answered ${res.status}`);
+  const payload = (await res.json()) as { symbols?: Record<string, unknown> };
+  const record = payload.symbols?.[symbol];
+  return record ? (record as Awaited<ReturnType<typeof api.getSymbols>>[number]) : null;
+}
 
 const TABS: ReadonlyArray<{ id: WatchlistFilter; label: string }> = [
   { id: "all", label: "All" },
@@ -32,6 +51,20 @@ function loadFavorites(): Set<string> {
   return new Set(Array.isArray(saved) ? saved.filter((x): x is string => typeof x === "string") : []);
 }
 
+/**
+ * What the Open button says after a press, in Hyperliquid mode.
+ *
+ * `failed` is used for an incomplete market list as well as for a bridge that did not
+ * answer: both mean "we could not find out", and neither entitles the panel to tell
+ * the trader the ticker does not exist.
+ */
+type HlOpenState =
+  | { kind: "idle" }
+  | { kind: "pressed" }
+  | { kind: "resolved"; symbol: string; note?: string }
+  | { kind: "not_found"; symbol: string; candidates: string[] }
+  | { kind: "failed"; symbol: string; reason: string; candidates: string[] };
+
 export function HlWatchlist({ symbols, ticks, selectedSymbol, onSelect }: WatchlistPanelProps) {
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState<WatchlistFilter>("all");
@@ -41,6 +74,13 @@ export function HlWatchlist({ symbols, ticks, selectedSymbol, onSelect }: Watchl
   const [viewport, setViewport] = useState(FALLBACK_VIEWPORT);
   const scroller = useRef<HTMLDivElement>(null);
   const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const [open, setOpen] = useState<HlOpenState>({ kind: "idle" });
+
+  /** Same highlight the mmds panels use, so a press looks the same everywhere. */
+  const flashPress = useCallback(() => {
+    setOpen({ kind: "pressed" });
+    window.setTimeout(() => setOpen((s) => (s.kind === "pressed" ? { kind: "idle" } : s)), FLASH_MS);
+  }, []);
 
   const toggleFavorite = useCallback((name: string) => {
     setFavorites((prev) => {
@@ -75,6 +115,54 @@ export function HlWatchlist({ symbols, ticks, selectedSymbol, onSelect }: Watchl
   const { start, end } = windowRange({ scrollTop, viewportHeight: viewport, rowHeight: ROW_HEIGHT, count: rows.length });
   const registry = getHlRegistry();
 
+  // Enter means "open this". The list below is a filter over Hyperliquid's own
+  // universe, so a code outside it matched nothing and Enter had no handler to reach —
+  // the box looked dead. This asks the registry, then the market-data bridge for the
+  // same ticker, because `GDX` or `US10Y` may be listed there rather than as a perp.
+  const openTyped = useCallback(
+    async (typed: string) => {
+      const text = typed.trim();
+      if (!text) return;
+      flashPress();
+      if (!registry) {
+        // No registry means Hyperliquid mode never finished composing; selecting is
+        // still the honest attempt, and there is nothing to claim about the result.
+        onSelect(text);
+        setOpen({ kind: "resolved", symbol: text, note: "market list not loaded" });
+        return;
+      }
+      try {
+        const found = await lookupHlSymbol(text, registry, bridgeResolve);
+        if (found.kind === "here") {
+          onSelect(found.market.symbol);
+          setOpen({ kind: "resolved", symbol: found.market.symbol });
+          return;
+        }
+        if (found.kind === "there") {
+          onSelect(found.symbol.name);
+          setOpen({ kind: "resolved", symbol: found.symbol.name, note: `not a perp — ${found.source}` });
+          return;
+        }
+        // Absence, unless the list is incomplete. Saying "does not exist" while a
+        // builder dex failed to load would be a lie with a confident face.
+        setOpen({
+          kind: found.partial ? "failed" : "not_found",
+          symbol: text,
+          reason: "the market list is incomplete right now, so this may still exist",
+          candidates: found.candidates,
+        });
+      } catch (error) {
+        setOpen({
+          kind: "failed",
+          symbol: text,
+          reason: error instanceof Error ? error.message : "neither feed answered",
+          candidates: hlCandidates(text, registry),
+        });
+      }
+    },
+    [flashPress, onSelect, registry],
+  );
+
   const onTabKey = (e: KeyboardEvent, index: number) => {
     const next = nextTabIndex(e.key, index, TABS.length);
     if (next === null) return;
@@ -88,14 +176,49 @@ export function HlWatchlist({ symbols, ticks, selectedSymbol, onSelect }: Watchl
     <div className="flex h-full flex-col" data-testid="hl-watchlist">
       <div className="border-b border-border bg-secondary px-3 py-2">
         <h3 className="mb-1.5 text-xs font-semibold uppercase tracking-wider text-muted-foreground">Markets</h3>
-        <input
-          type="search"
-          aria-label="Search markets"
-          placeholder="Search markets…"
-          value={query}
-          onChange={(e) => setQuery(e.target.value)}
-          className="w-full text-xs"
-        />
+        <div className="flex items-center gap-1">
+          <input
+            type="search"
+            aria-label="Search markets"
+            placeholder="Search, or type a ticker and press Enter"
+            value={query}
+            onChange={(e) => {
+              setQuery(e.target.value);
+              setOpen({ kind: "idle" });
+            }}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") {
+                e.preventDefault();
+                void openTyped(query);
+              }
+            }}
+            className="min-w-0 flex-1 text-xs"
+          />
+          <SymbolOpenButton state={open} disabled={!query.trim()} onPress={() => void openTyped(query)} />
+        </div>
+        {open.kind === "not_found" || open.kind === "failed" ? (
+          <div data-testid="hl-open-status" className="pt-1 text-[10px] leading-snug text-muted-foreground">
+            <p>
+              No Hyperliquid market named &ldquo;{open.symbol}&rdquo;
+              {open.kind === "failed" && open.reason ? ` — ${open.reason}` : "."}
+            </p>
+            {open.candidates.length > 0 && (
+              <p className="mt-1 flex flex-wrap items-center gap-1">
+                <span>Closest:</span>
+                {open.candidates.map((name) => (
+                  <button
+                    key={name}
+                    type="button"
+                    onClick={() => void openTyped(name)}
+                    className="rounded bg-card px-1.5 py-0.5 text-foreground hover:bg-primary/20"
+                  >
+                    {name}
+                  </button>
+                ))}
+              </p>
+            )}
+          </div>
+        ) : null}
       </div>
 
       <div role="tablist" aria-label="Market categories" className="flex gap-1 overflow-x-auto border-b border-border px-2 py-1 text-[10px]">

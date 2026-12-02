@@ -1,5 +1,5 @@
 import { useQueryClient } from "@tanstack/react-query";
-import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useIsFeedConnected } from "../components/ConnectionIndicator.tsx";
 import {
   TerminalContext,
@@ -301,7 +301,25 @@ export function TerminalProvider({ children }: { children: ReactNode }) {
     return () => window.clearTimeout(timer);
   }, [chartKey]);
 
-  const { data: candles = [] } = useCandles(selectedSymbol, timeframe, candleLimit, replayVersion);
+  const { data: candles = [], error: candlesError } = useCandles(
+    selectedSymbol,
+    timeframe,
+    candleLimit,
+    replayVersion,
+  );
+  // A chart that cannot be drawn has to say so. Without this the failed query
+  // leaves `candles` at its default empty array and the terminal shows a blank
+  // pane forever — which is exactly how an unpriceable ticker looked: typing it
+  // appeared to do nothing at all. Keyed on symbol+timeframe so one complaint per
+  // attempt, and a later success never re-fires it.
+  const chartErrorKey = candlesError ? `${selectedSymbol}|${timeframe}` : null;
+  const lastChartErrorKey = useRef<string | null>(null);
+  useEffect(() => {
+    if (!chartErrorKey || !candlesError) return;
+    if (lastChartErrorKey.current === chartErrorKey) return;
+    lastChartErrorKey.current = chartErrorKey;
+    toast.error("No Chart", getErrorMessage(candlesError));
+  }, [chartErrorKey, candlesError]);
   const { replayCandles, replayTradeEvents } = useReplayChartData(activeAccountId);
   useReplayPlayback(activeAccountId ?? "");
 

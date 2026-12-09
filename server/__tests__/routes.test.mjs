@@ -65,6 +65,9 @@ const vendorResponses = {
 /** What the vendor says about a code when asked to describe it. */
 const screenerRowsByCode = {
   GDX: { code: "GDX", name: "VanEck Gold Miners ETF", exchange: "NYSEARCA", sector: "" },
+  // The fund the spot-metal aliases stand in for: a listed ETF, so the screener has
+  // a row for it — the spot codes themselves (XAGUSD, XAUUSD) never get this far.
+  SLV: { code: "SLV", name: "iShares Silver Trust", exchange: "NYSEARCA", sector: "" },
 };
 
 /**
@@ -382,6 +385,19 @@ describe("/api/search", () => {
     expect(status).toBe(502);
     expect(body.error).toBe("market_data_unavailable");
   });
+
+  it("answers a curated spot alias with the fund it stands in for", async () => {
+    // XAGUSD is the report that started this: spot silver, priced nowhere, answered
+    // "Not Found" for one of the codes traders type most.
+    const { status, body } = await search("XAGUSD");
+
+    expect(status).toBe(200);
+    expect(body.matches).toHaveLength(1);
+    expect(body.matches[0]).toMatchObject({ id: "SLV", name: "SLV", country: "US", aliasFor: "XAGUSD" });
+    // The substitution is a local map: the spot code itself is never asked of the
+    // vendor, so the answer costs nothing the vendor bills for.
+    expect(vendorCalls.some((c) => c.pathname.includes("XAGUSD"))).toBe(false);
+  });
 });
 
 describe("/api/quote", () => {
@@ -427,6 +443,14 @@ describe("/api/quote", () => {
     expect(bad.body.error).toBe("unknown_symbol");
     expect(bad.body.detail).toContain("US");
     expect(bad.body.hint).toContain("GDX.AU");
+  });
+
+  it("quotes a curated spot alias as the fund it stands in for", async () => {
+    // The chart, the header and the paper engine all trade the target: quoting
+    // XAGUSD means SLV's price, never a 404 for a code the vendor has never heard.
+    const { status, body } = await quote("XAGUSD");
+    expect(status).toBe(200);
+    expect(body.quote).toMatchObject({ symbol: "SLV", last: 170 });
   });
 
   it("wants a symbol", async () => {
@@ -485,6 +509,15 @@ describe("/api/candles", () => {
     await candles("symbol=AAPL&timeframe=1d");
     expect(streamStats().polling).toContain("AAPL");
   });
+
+  it("charts a curated spot alias under the target's history", async () => {
+    // History is addressed by the bare code MMDS keys by — the alias rewrite
+    // happens at parse time, so `XAGUSD` asks for SLV's bars and nothing else.
+    const { status, body } = await candles("symbol=XAGUSD&timeframe=1d&limit=1");
+    expect(status).toBe(200);
+    expect(body.candles).toHaveLength(1);
+    expect(body.meta.symbol).toBe("SLV");
+  });
 });
 
 describe("/api/stream", () => {
@@ -519,6 +552,17 @@ describe("/api/stream", () => {
     // prices. Collapsing them would quote Sydney money on the New York chart.
     expect(polling).toContain("GDX");
     expect(polling).toContain("GDX.AU");
+  });
+
+  it("polls a curated spot alias as the fund it stands in for", async () => {
+    await readFrames("/api/stream?symbols=XAGUSD");
+    const polling = streamStats().polling;
+
+    // Ticks land under the name the terminal trades by, so a chart opened on the
+    // alias marks the same price the header quotes — and the spot code itself is
+    // never sent upstream, where it would be refused on every pass.
+    expect(polling).toContain("SLV");
+    expect(polling).not.toContain("XAGUSD");
   });
 });
 

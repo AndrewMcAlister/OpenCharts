@@ -17,7 +17,7 @@ vi.hoisted(() => {
 /** Calls made upstream, in order: `[method, symbol-or-market]`. */
 let calls = [];
 /** Codes the market prices, per market. Everything else answers `unpriced`. */
-let priced = { US: ["AAPL", "GDX"], AU: ["CBA", "GDX", "QAN"] };
+let priced = { US: ["AAPL", "GDX", "SLV", "GLD"], AU: ["CBA", "GDX", "QAN"] };
 /**
  * Codes that exist as something other than a listed share, per market and class.
  * `US10Y` is the real case: `/price` refuses it, `/screener` has no row for it, and
@@ -84,7 +84,7 @@ const {
 
 beforeEach(() => {
   calls = [];
-  priced = { US: ["AAPL", "GDX"], AU: ["CBA", "GDX", "QAN"] };
+  priced = { US: ["AAPL", "GDX", "SLV", "GLD"], AU: ["CBA", "GDX", "QAN"] };
   barred = { US: { rates: ["US10Y"] }, AU: {} };
   __resetRegistryForTests();
 });
@@ -260,6 +260,48 @@ describe("searchSymbols", () => {
     const spent = calls.length;
     await searchSymbols("gdx");
     expect(calls.length).toBe(spent);
+  });
+});
+
+describe("curated spot aliases", () => {
+  // XAGUSD and XAUUSD are the codes traders type most after crypto, and the ones
+  // no listed market prices: the vendor has no spot-metal data at all (probed,
+  // metered, `Ticker Not Found`). Without the map the terminal answers "Not Found"
+  // for both; with it, they chart the funds that stand in — labelled as proxies.
+  it("rewrites a spot code to the fund that stands in for it, before anything is asked", () => {
+    expect(parseSymbol("XAGUSD")).toMatchObject({ id: "SLV", country: "US", key: "SLV@US", aliasFor: "XAGUSD" });
+    expect(parseSymbol("xauusd")).toMatchObject({ id: "GLD", aliasFor: "XAUUSD" });
+    // A code with no alias is untouched.
+    expect(parseSymbol("GDX")).not.toHaveProperty("aliasFor");
+  });
+
+  it("resolves the alias without ever asking the market for the spot code", async () => {
+    const rec = await resolve("XAGUSD");
+    expect(rec).toMatchObject({ id: "SLV", name: "SLV", country: "US", aliasFor: "XAGUSD" });
+    // The rewrite happens at parse time, so the spot code never reaches the vendor.
+    expect(calls.filter(([, sym]) => sym.startsWith("XAGUSD"))).toEqual([]);
+    expect(calls.some(([kind, sym]) => kind === "price" && sym === "SLV@US")).toBe(true);
+  });
+
+  it("keeps the alias off the target's own record and cache", async () => {
+    await resolve("XAGUSD");
+    const plain = await resolve("SLV");
+    expect(plain.aliasFor).toBeUndefined();
+    // The cached target record is the same object however it is asked for.
+    expect(await resolve("SLV")).toBe(plain);
+  });
+
+  it("answers a search with the single venue and the substitution named", async () => {
+    const matches = await searchSymbols("XAGUSD");
+    expect(matches).toHaveLength(1);
+    expect(matches[0]).toMatchObject({ name: "SLV", country: "US", aliasFor: "XAGUSD" });
+    // A curated proxy has one venue: the other market is not asked.
+    expect(calls.some(([kind, sym]) => sym === "SLV@AU")).toBe(false);
+  });
+
+  it("leaves a code no market prices as null, alias or no alias", async () => {
+    expect(await resolve("ZZZZZZ")).toBeNull();
+    expect(await searchSymbols("ZZZZZZ")).toEqual([]);
   });
 });
 

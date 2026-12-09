@@ -149,6 +149,28 @@ describe("useSymbolOpen", () => {
     expect(result.current.state).toMatchObject({ kind: "resolved", symbol: "GDX" });
   });
 
+  it("opens a curated proxy and says what it stands in for", async () => {
+    // XAGUSD is priced nowhere: the server answers with the fund that tracks silver
+    // and marks it `aliasFor`. The chart opens the fund and the label under the box
+    // says so — a silent swap is the wrong-instrument failure one layer down.
+    useSource(undefined, async () => [{ ...record("SLV", "US"), aliasFor: "XAGUSD" }]);
+    const opened: string[] = [];
+    const { result } = renderHook(() => useSymbolOpen((s) => void opened.push(s)));
+    await press(result, "XAGUSD");
+    expect(opened).toEqual(["SLV"]);
+    expect(result.current.state).toMatchObject({ kind: "resolved", symbol: "SLV", note: "proxy for XAGUSD" });
+  });
+
+  it("labels the proxy on the single-symbol path too", async () => {
+    // An adapter with a lookup but no search gets the same labelled answer.
+    useSource(async () => ({ ...record("SLV", "US"), aliasFor: "XAGUSD" }));
+    const opened: string[] = [];
+    const { result } = renderHook(() => useSymbolOpen((s) => void opened.push(s)));
+    await press(result, "XAGUSD");
+    expect(opened).toEqual(["SLV"]);
+    expect(result.current.state).toMatchObject({ kind: "resolved", symbol: "SLV", note: "proxy for XAGUSD" });
+  });
+
   it("asks the multi-venue question before the single-symbol lookup", async () => {
     // The collapse was a single-symbol lookup: it names one market and cannot say
     // there are two. Search must be asked first when the adapter has both.

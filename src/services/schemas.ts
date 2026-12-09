@@ -161,6 +161,13 @@ export const SymbolSchema = z.object({
    * same instrument, and a search result without this cannot be labelled.
    */
   country: z.string().optional(),
+  /**
+   * The code this record stands in for when the answer is a curated proxy: a spot
+   * code the data service cannot price at all (XAGUSD, XAUUSD), charted as the
+   * listed fund that tracks it. Absent on every ordinary listing. The terminal
+   * renders it as "SLV — proxy for XAGUSD" rather than passing the swap off.
+   */
+  aliasFor: z.string().optional(),
   displayName: z.string().nullable(),
   category: z.string(),
   contractSize: z.number(),

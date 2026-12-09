@@ -97,7 +97,7 @@ export function useSymbolOpen(onSymbolChange: (symbol: string) => void): UseSymb
       seq.current += 1;
       clearTimers();
       onSymbolChange(name);
-      setState({ kind: "resolved", symbol: venueLabel(match) });
+      setState({ kind: "resolved", symbol: venueLabel(match), note: proxyNote(match) });
     },
     [clearTimers, onSymbolChange],
   );
@@ -192,7 +192,7 @@ export function useSymbolOpen(onSymbolChange: (symbol: string) => void): UseSymb
         // typed spelling would leave a second, differently-cased instrument in the store.
         const name = resolved.name || symbol;
         onSymbolChange(name);
-        setState({ kind: "resolved", symbol: name });
+        setState({ kind: "resolved", symbol: name, note: proxyNote(resolved) });
         return;
       }
 
@@ -207,7 +207,7 @@ export function useSymbolOpen(onSymbolChange: (symbol: string) => void): UseSymb
         const only = found[0]!;
         const name = only.name || symbol;
         onSymbolChange(name);
-        setState({ kind: "resolved", symbol: name });
+        setState({ kind: "resolved", symbol: name, note: proxyNote(only) });
         return;
       }
 
@@ -218,6 +218,17 @@ export function useSymbolOpen(onSymbolChange: (symbol: string) => void): UseSymb
   );
 
   return { state, busy: state.kind === "resolving", open, openMatch, clear };
+}
+
+/**
+ * The line under the box when the record is a curated proxy — a spot code the
+ * data service cannot price at all (XAGUSD), answered with the listed fund that
+ * stands in for it (SLV). The substitution is the whole point of the label:
+ * charting SLV for a typed XAGUSD without saying so would be the
+ * silent-wrong-instrument failure this hook exists to prevent, one layer down.
+ */
+function proxyNote(symbol: Pick<Symbol, "aliasFor">): string | undefined {
+  return symbol.aliasFor ? `proxy for ${symbol.aliasFor}` : undefined;
 }
 
 /**

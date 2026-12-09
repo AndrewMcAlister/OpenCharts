@@ -1,3 +1,4 @@
+import { aliasOf } from "./aliases.mjs";
 import { config } from "./config.mjs";
 import { MmdsError, getBars, getPrice, screenerRows, zoneOf } from "./mmds.mjs";
 import { listSymbols } from "./universe.mjs";
@@ -82,6 +83,12 @@ function assetClassParam(assetClass) {
  * when it has none. `MMDS_DEFAULT_COUNTRY` is how a deployment that lives on one
  * exchange types bare tickers and gets that exchange; the other market stays
  * reachable by spelling it out.
+ *
+ * A curated spot alias (`XAGUSD`) becomes the instrument that stands in for it
+ * here, before anything else looks at the pair: the target is the identity from
+ * this point on, so candles, ticks and orders all address it and only `aliasFor`
+ * on the parse result remembers what was typed. See aliases.mjs for why these
+ * codes need the substitution at all.
  */
 export function parseSymbol(input, defaultCountry = config.defaultCountry) {
   const text = String(input || "").trim().toUpperCase();
@@ -89,6 +96,10 @@ export function parseSymbol(input, defaultCountry = config.defaultCountry) {
   const suffix = match?.[2];
   const bare = (match ? match[1] : text).trim();
   if (!bare) return null;
+  const alias = aliasOf(bare);
+  if (alias) {
+    return { id: alias.target, country: alias.country, key: `${alias.target}@${alias.country}`, suffixed: false, aliasFor: bare };
+  }
   const country = suffix && MARKETS.has(suffix) ? suffix : String(defaultCountry || "US").toUpperCase();
   return { id: bare, country, key: `${bare}@${country}`, suffixed: Boolean(match) };
 }
@@ -275,7 +286,9 @@ export async function resolve(input) {
   const { id, country, key } = parsed;
 
   const hit = resolved.get(key);
-  if (hit && hit.expires > Date.now()) return hit.record;
+  // An alias is answered with a copy that names what was typed; the cached record
+  // itself stays plain, so a direct lookup of the target never inherits the alias.
+  if (hit && hit.expires > Date.now()) return parsed.aliasFor ? { ...hit.record, aliasFor: parsed.aliasFor } : hit.record;
   if (!hit && failures.get(key) > Date.now() - NEGATIVE_TTL_MS) return null;
 
   const pending = inflight.get(key);
@@ -313,7 +326,10 @@ export async function resolve(input) {
       resolved.set(key, { record: rec, expires: Date.now() + config.symbolResolveTtlMs });
       failures.delete(key);
       failureReasons.delete(key);
-      return rec;
+      // The target's record is what gets cached and what every downstream layer
+      // trades by; the alias travels on the copy that goes back to the caller, so
+      // the terminal can say "proxy for XAGUSD" instead of silently charting SLV.
+      return parsed.aliasFor ? { ...rec, aliasFor: parsed.aliasFor } : rec;
     } catch (error) {
       failures.set(key, Date.now());
       failureReasons.set(key, error);
@@ -341,6 +357,10 @@ export async function resolve(input) {
  *
  * Empty means nowhere prices it — never that the code is merely absent from one
  * market. `null`/`undefined` input is no question at all, also answered empty.
+ *
+ * A curated spot alias has exactly one venue — the market its entry names — so
+ * it is not asked of the others, and the answer carries `aliasFor` back so the
+ * terminal can say what was substituted.
  */
 export async function searchSymbols(input) {
   const text = String(input || "").trim().toUpperCase();
@@ -349,9 +369,11 @@ export async function searchSymbols(input) {
 
   // `.AU` names a market; an unknown suffix such as `BRK.B` is part of the code.
   const scoped = text.endsWith(`.${parsed.country}`);
-  const countries = scoped
-    ? [parsed.country]
-    : [config.defaultCountry, ...markets().filter((country) => country !== config.defaultCountry)];
+  const countries = parsed.aliasFor
+    ? [parsed.country] // a curated proxy names its market; there is no second venue to offer
+    : scoped
+      ? [parsed.country]
+      : [config.defaultCountry, ...markets().filter((country) => country !== config.defaultCountry)];
 
   const asked = countries.map((country) => ({
     key: `${parsed.id}@${country}`,
@@ -368,8 +390,15 @@ export async function searchSymbols(input) {
     .find((error) => error && !isRefusal(error));
   if (unreachable) throw unreachable;
 
+  // `asked` is rebuilt from the rewritten parse, so what was typed survives only
+  // on `parsed.aliasFor` — attach it back, or the proxy would look like the code
+  // the user typed.
+  const annotated = parsed.aliasFor
+    ? found.map((record) => (record ? { ...record, aliasFor: parsed.aliasFor } : record))
+    : found;
+
   const seen = new Set();
-  return found.filter((record) => {
+  return annotated.filter((record) => {
     if (!record || seen.has(record.name)) return false;
     seen.add(record.name);
     return true;

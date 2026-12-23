@@ -8,6 +8,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
  */
 vi.hoisted(() => {
   process.env.LOG = "0";
+  delete process.env.MMDS_Password;
+  delete process.env.MMDS_PASSWORD;
   process.env.MMDS_RETRIES = "2";
   process.env.MMDS_RETRY_BACKOFF_MS = "1";
   process.env.MMDS_RETRY_WINDOW_MS = "10";

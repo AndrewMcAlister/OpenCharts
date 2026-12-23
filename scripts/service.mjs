@@ -44,7 +44,7 @@ const LOG_DIR = process.env.OPENCHARTS_LOG_DIR || path.join(process.env.PROGRAMD
 /**
  * Every knob `server/config.mjs` reads that is worth carrying from the shell into
  * the service. Matched by prefix so a new MMDS_* setting needs no change here.
- * Secrets never belong in this list — the terminal needs none.
+ * MMDS_Password is forwarded for MMDS login, but redacted from console output.
  */
 const FORWARD_PREFIX = /^(MMDS_|TICK_)/;
 const FORWARD_NAMES = ["HOST", "PORT", "STATIC_DIR", "ALLOWED_HOSTS", "LOG"];
@@ -73,8 +73,9 @@ function fail(message) {
 function must(...args) {
   const res = nssm(...args);
   if (res.code !== 0) {
+    const shownArgs = args.map((arg) => (/^MMDS_PASSWORD=/i.test(arg) ? "MMDS_PASSWORD=<redacted>" : arg));
     fail(
-      `nssm ${args.join(" ")} failed (${res.code}).\n${res.err || res.out}` +
+      `nssm ${shownArgs.join(" ")} failed (${res.code}).\n${res.err || res.out}` +
         (/(access|denied|elevat)/i.test(res.err + res.out) ? "\n\nRun this from an elevated prompt." : ""),
     );
   }
@@ -188,7 +189,10 @@ function install(rest) {
   console.log(`  entry:    ${ENTRY}`);
   console.log(`  root:     ${path.join(ROOT, "dist")}`);
   console.log(`  log:      ${log}`);
-  console.log(`  env:      ${env.size ? [...env].map(([k, v]) => `${k}=${v}`).join(" ") : "(defaults)"}`);
+  const shownEnv = [...env].map(([key, value]) =>
+    /^MMDS_PASSWORD$/i.test(key) ? `${key}=<redacted>` : `${key}=${value}`,
+  );
+  console.log(`  env:      ${shownEnv.length ? shownEnv.join(" ") : "(defaults)"}`);
 
   // `nssm start` refuses a service that is already running, and a reconfigure
   // only takes effect on restart: stop-start it when it is up, start it when not.

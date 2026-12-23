@@ -25,7 +25,7 @@ export class MmdsError extends Error {
   }
 }
 
-async function call(pathname, { method = "GET", body, headers, timeoutMs } = {}) {
+async function request(pathname, { method = "GET", body, headers, timeoutMs } = {}) {
   const budget = timeoutMs ?? config.mmdsTimeoutMs;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), budget);
@@ -60,6 +60,93 @@ async function call(pathname, { method = "GET", body, headers, timeoutMs } = {})
     clearTimeout(timer);
     if (config.log && Date.now() - started > 5_000) {
       console.warn(`[mmds] slow ${method} ${pathname} ${Date.now() - started}ms`);
+    }
+  }
+}
+
+// ── Authentication ──────────────────────────────────────────────────────────
+
+/**
+ * MMDS exchanges the shared password for a process-local bearer token. Login
+ * is lazy so an open service still works, and the token is reused until it is
+ * close to expiry. A 401 invalidates it once: MMDS restarts forget every token.
+ */
+let bearer = null;
+let bearerExpiresAt = 0;
+let loginInFlight = null;
+let openService = false;
+
+const password = () => String(config.mmdsPassword ?? "").trim();
+
+function clearBearer() {
+  bearer = null;
+  bearerExpiresAt = 0;
+}
+
+async function login() {
+  const payload = await request("/auth/login", {
+    method: "POST",
+    body: { password: password() },
+    timeoutMs: config.mmdsTimeoutMs,
+  });
+  const token = payload?.token;
+  if (typeof token !== "string" || !token) {
+    throw new MmdsError("/auth/login", 200, { error: "invalid-login-response" });
+  }
+  bearer = token;
+  const expiresIn = Number(payload?.expires_in);
+  bearerExpiresAt = Date.now() + (Number.isFinite(expiresIn) && expiresIn > 0 ? expiresIn : 43_200) * 1000;
+  return bearer;
+}
+
+async function getBearer() {
+  if (!password() || openService) return null;
+  if (bearer && bearerExpiresAt > Date.now() + 30_000) return bearer;
+  if (!loginInFlight) {
+    loginInFlight = (async () => {
+      try {
+        return await login();
+      } catch (error) {
+        if (
+          error instanceof MmdsError &&
+          error.status === 503 &&
+          error.detail?.error === "password-not-configured"
+        ) {
+          // The service has auth disabled; its guard lets requests through.
+          openService = true;
+          clearBearer();
+          return null;
+        }
+        throw error;
+      } finally {
+        loginInFlight = null;
+      }
+    })();
+  }
+  return loginInFlight;
+}
+
+/** Call an MMDS route with a bearer, refreshing once if the token was forgotten. */
+async function call(pathname, options = {}) {
+  let refreshed = false;
+  for (;;) {
+    const token = await getBearer();
+    try {
+      return await request(pathname, {
+        ...options,
+        headers: {
+          ...options.headers,
+          ...(token ? { authorization: `Bearer ${token}` } : {}),
+        },
+      });
+    } catch (error) {
+      if (error instanceof MmdsError && error.status === 401 && password() && !refreshed) {
+        refreshed = true;
+        openService = false;
+        clearBearer();
+        continue;
+      }
+      throw error;
     }
   }
 }

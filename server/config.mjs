@@ -29,6 +29,8 @@ export const config = {
 
   /** The McTrader Market Data Service that owns every price on this box. */
   mmdsBase: origin(process.env.MMDS_BASE, "http://127.0.0.1:8003"),
+  /** Shared password exchanged for an MMDS bearer token; never log this value. */
+  mmdsPassword: (process.env.MMDS_Password ?? process.env.MMDS_PASSWORD ?? "").trim(),
   /**
    * Two budgets, because the two kinds of call are nothing alike: a quote read
    * is milliseconds, while an intraday frame the service has never pulled goes

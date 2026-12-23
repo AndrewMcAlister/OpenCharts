@@ -787,6 +787,9 @@ entitlements and the bill, and answers REST on loopback. OpenCharts ships a brid
 for that shape — [`server/`](server) plus
 [`examples/mmds-adapter`](examples/mmds-adapter) — wired to the McTrader Market Data
 Service (MMDS) on `127.0.0.1:8003`, which serves US and Australian equities here.
+When MMDS has a shared password, the bridge reads `MMDS_Password` from its process
+environment, exchanges it at `/auth/login`, and carries the resulting bearer token
+on subsequent calls.
 
 ```bash
 npm run build:mmds

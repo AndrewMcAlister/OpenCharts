@@ -11,6 +11,8 @@ import http from "node:http";
  */
 vi.hoisted(() => {
   process.env.LOG = "0";
+  delete process.env.MMDS_Password;
+  delete process.env.MMDS_PASSWORD;
   process.env.MMDS_SYMBOLS_FILE = "server/__tests__/fixtures/universe.json";
   process.env.MMDS_TIMEFRAME_FALLBACK = "";
   // The production lane pauses a second between bar calls so the vendor's store

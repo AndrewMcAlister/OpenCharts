@@ -39,6 +39,7 @@ import type { Order, PlaceOrderInput, Position, Symbol } from "../services/schem
 import { useTradingStore } from "../services/store.tsx";
 import { toast } from "../services/toast.ts";
 import {
+  DEFAULT_TIMEFRAME,
   type DrawingTool,
   type MagnetMode,
   TIMEFRAMES,
@@ -61,10 +62,12 @@ import { getPipDigits } from "../pages/trading/utils.ts";
  * selections or visibility flags are kept here.
  */
 
-/** Stored timeframe for a symbol, or the 15m default. */
+/** Stored timeframe for a symbol, or the daily default. */
 function readStoredTimeframe(symbol: string): Timeframe {
   const saved = safeStorage.getItem(`tf_${symbol}`);
-  return saved && TIMEFRAMES.includes(saved as Timeframe) ? (saved as Timeframe) : "15m";
+  return saved && TIMEFRAMES.includes(saved as Timeframe)
+    ? (saved as Timeframe)
+    : DEFAULT_TIMEFRAME;
 }
 
 function getErrorMessage(err: unknown): string {

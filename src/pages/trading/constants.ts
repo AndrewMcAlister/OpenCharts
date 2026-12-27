@@ -3,6 +3,9 @@
 export const TIMEFRAMES = ["1m", "5m", "15m", "30m", "1h", "4h", "1d", "1w"] as const;
 export type Timeframe = (typeof TIMEFRAMES)[number];
 
+/** Timeframe a symbol's chart opens on when nothing is stored for it yet. */
+export const DEFAULT_TIMEFRAME: Timeframe = "1d";
+
 /**
  * Master switch for session replay (HUD + scrubber). Backed by the demo replay
  * provider in services/demo/replay.ts: the buffer is the bundled 1m history for
